@@ -221,7 +221,8 @@
 		template<typename cFloat>
 		void	filterFFT	(double neigh);
 
-		void	nRun		(SpectrumMaskType mask = SPMASK_FLAT, nRunType nrt = NRUN_KGV);
+		void	nRun		(SpectrumMaskType mask = SPMASK_FLAT, nRunType nrt = NRUN_KGV,
+		                     double radiusMask = 0.0);
 		void	nSRun		(SpectrumMaskType mask = SPMASK_FLAT, nRunType nrt = NRUN_KGV);
 		void	nSHTRun		();
 		void	pRun		();

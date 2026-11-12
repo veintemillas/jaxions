@@ -49,6 +49,8 @@ set(USE_CYL_J0_VECTOR_CACHE OFF CACHE BOOL
     "Cache the complete cylindrical J0 transform table in a vector")
 
 set(USE_NN_BINS OFF CACHE BOOL "Output occupation number bins")
+set(USE_DISCRETE_K2_TABLE_IN_SPECTRUM OFF CACHE BOOL
+    "Use the lap=1 lattice k^2 table in Cartesian Re/Im gradient spectra")
 
 # do all the build definitions
 #
@@ -179,6 +181,9 @@ if(USE_PAXION_SMALL_X_POT)
 endif()
 if(USE_CYL_J0_VECTOR_CACHE)
   add_compile_definitions(USE_CYL_J0_VECTOR_CACHE)
+endif()
+if(USE_DISCRETE_K2_TABLE_IN_SPECTRUM)
+  add_compile_definitions(USE_DISCRETE_K2_TABLE_IN_SPECTRUM)
 endif()
 
 set(OUTPUT_FLAGS "")

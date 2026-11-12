@@ -68,7 +68,8 @@ MeasData	Measureme  (Scalar *axiona, MeasInfo info)
 	SpectrumMaskType mask = info.mask ;
 	LogMsg(VERB_HIGH,"[Meas ...] spmtype, mask passed = %d",mask);
 	if (axiona->Field() == FIELD_SAXION)
-		mask = mask & (SPMASK_FLAT | SPMASK_VIL | SPMASK_VIL2 | SPMASK_REDO | SPMASK_GAUS | SPMASK_DIFF | SPMASK_BALL | SPMASK_SAXI);
+		mask = mask & (SPMASK_FLAT | SPMASK_VIL | SPMASK_VIL2 | SPMASK_REDO |
+			SPMASK_GAUS | SPMASK_DIFF | SPMASK_BALL | SPMASK_VILR2 | SPMASK_SAXI);
 	else if (axiona->Field() == FIELD_AXION){
 		// if (mask & (SPMASK_VIL | SPMASK_VIL2 | SPMASK_REDO | SPMASK_GAUS | SPMASK_DIFF))
 		// 	mask = mask | SPMASK_FLAT;
@@ -722,19 +723,19 @@ writePMapHdf5s (axiona, LAB);
 
 			char PRELABEL[256];
 			char LABEL[256];
-			string           masklab[11] = {"0", "Vi", "Vi2", "Bal", "Red", "Gau", "Dif", "Axit", "Axit2", "AxitV", "Saxi"};
-			SpectrumMaskType maskara[11] = {SPMASK_FLAT,SPMASK_VIL,SPMASK_VIL2,SPMASK_BALL,SPMASK_REDO,SPMASK_GAUS,SPMASK_DIFF,SPMASK_AXIT,SPMASK_AXIT2,SPMASK_AXITV,SPMASK_SAXI};
-			bool             prntmsk[11] = {false,true,true,true,true,true,true,true,true,true,false};
-			bool             mulmask[11] = {false,false,false,true,true,true,true,true,true,false,false};
-			bool             needene[11] = {false,false,false,false,false,false,false,true,true,true,false};
+			string           masklab[12] = {"0", "Vi", "Vi2", "Bal", "Red", "Gau", "Dif", "ViR2", "Axit", "Axit2", "AxitV", "Saxi"};
+			SpectrumMaskType maskara[12] = {SPMASK_FLAT,SPMASK_VIL,SPMASK_VIL2,SPMASK_BALL,SPMASK_REDO,SPMASK_GAUS,SPMASK_DIFF,SPMASK_VILR2,SPMASK_AXIT,SPMASK_AXIT2,SPMASK_AXITV,SPMASK_SAXI};
+			bool             prntmsk[12] = {false,true,true,true,true,true,true,false,true,true,true,false};
+			bool             mulmask[12] = {false,false,false,true,true,true,true,true,true,true,false,false};
+			bool             needene[12] = {false,false,false,false,false,false,false,false,true,true,true,false};
 
 			LogMsg(VERB_NORMAL, "[Meas %d] masks are %d",indexa,mask);LogFlush();
-			for (size_t i=0; i < 11 ; i++)
+			for (size_t i=0; i < 12 ; i++)
 			{
 				LogMsg(VERB_HIGH, "[Meas %d] maskara[%d]=%d",indexa,i,maskara[i]);LogFlush();
 			}
 
-			for (size_t i=0; i < 11; i++)
+			for (size_t i=0; i < 12; i++)
 			{
 				LogMsg(VERB_HIGH,   "[Meas %d] mask %s (%d) irmask %d",indexa,masklab[i].c_str(),i,irmask);LogFlush();
 				if ( !(mask & maskara[i])){
@@ -776,7 +777,8 @@ writePMapHdf5s (axiona, LAB);
 						 * derivative in nRun; the Cartesian mask-map builder assumes a
 						 * three-dimensional layout and must not be called here. */
 						selfContainedMask = selfContainedMask ||
-							maskara[i] == SPMASK_VIL || maskara[i] == SPMASK_VIL2;
+							maskara[i] == SPMASK_VIL || maskara[i] == SPMASK_VIL2 ||
+							maskara[i] == SPMASK_VILR2;
 #endif
 						// The masker() builds/prints the mask map via the axion/saxion
 						// machinery; it is not defined for the paxion field, whose
@@ -839,7 +841,9 @@ writePMapHdf5s (axiona, LAB);
 								LogMsg(VERB_NORMAL, "[Meas %d] Spectrum %s",indexa,masklab[i].c_str());LogFlush();
 							}
 								// prof.start();
-									specAna.nRun(maskara[i], nruntype & (NRUN_K | NRUN_G | NRUN_V | NRUN_S));
+								specAna.nRun(maskara[i],
+									nruntype & (NRUN_K | NRUN_G | NRUN_V | NRUN_S),
+									rmasktab[ii]);
 										// prof.stop();
 											sprintf(LABEL, "NSPA_%s", masklab[i].c_str());
 												// prof.add(std::string(LABEL), 0.0, 0.0);

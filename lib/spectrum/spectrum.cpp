@@ -175,6 +175,13 @@ void	SpecBin::fillBins	() {
 			if (kz > static_cast<int>(hTz)) kz -= static_cast<int>(Tz);
 
 			double k2    = (double) kx*kx + ky*ky + kz*kz*pzrescale;
+#ifdef USE_DISCRETE_K2_TABLE_IN_SPECTRUM
+			// Eigenvalue of -Laplacian for the nearest-neighbour (lap=1)
+			// stencil. Keep continuum |n| above for radial bin assignment.
+			const double k2Lap1 = cosTable[std::abs(kx)]
+			                    + cosTable[std::abs(ky)]
+			                    + cosTable[std::abs(kz)];
+#endif
 
 			/* Select the bin
 			there might be more options here in the future */
@@ -217,8 +224,18 @@ void	SpecBin::fillBins	() {
 				case	SPECTRUM_KS:
 				case	SPECTRUM_GS:
 				case 	SPECTRUM_VS:
-				case 	SPECTRUM_GVS:
 					k2 *= (4.*M_PI*M_PI)/(field->BckGnd()->PhysSize()*field->BckGnd()->PhysSize());
+					w  = sqrt(k2 + mass2Sax);
+					m  = std::abs(static_cast<cFloat *>(field->m2Cpu())[idx]);
+					m2 = 0.;
+					break;
+
+				case 	SPECTRUM_GVS:
+#ifdef USE_DISCRETE_K2_TABLE_IN_SPECTRUM
+					k2 = k2Lap1;
+#else
+					k2 *= (4.*M_PI*M_PI)/(field->BckGnd()->PhysSize()*field->BckGnd()->PhysSize());
+#endif
 					w  = sqrt(k2 + mass2Sax);
 					m  = std::abs(static_cast<cFloat *>(field->m2Cpu())[idx]);
 					m2 = 0.;
@@ -879,12 +896,13 @@ void	SpecBin::maskPaxionEnergyAxitv	() {
 
 // axion number spectrum
 
-void	SpecBin::nRun	(SpectrumMaskType mask, nRunType nrt){
+void	SpecBin::nRun	(SpectrumMaskType mask, nRunType nrt, double radiusMask){
 
 #ifdef USE_2DCYL
-	CylindricalSpectrum::nRun(*this, mask, nrt);
+	CylindricalSpectrum::nRun(*this, mask, nrt, radiusMask);
 	return;
 #endif
+	(void) radiusMask;
 
 #define NRUN_DISPATCH(Float, Mask) SpecBin::nRun<Float, Mask>(nrt)
 

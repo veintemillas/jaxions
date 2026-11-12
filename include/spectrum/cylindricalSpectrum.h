@@ -12,13 +12,15 @@ class SpecBin;
 // measurement code.
 class CylindricalSpectrum {
 public:
-	static void nRun(SpecBin &spectrum, SpectrumMaskType mask, nRunType nrt);
+	static void nRun(SpecBin &spectrum, SpectrumMaskType mask, nRunType nrt,
+	                 double radiusMask);
 	static void modeData(SpecBin &spectrum);
 
 private:
 	template<typename Float>
 	static std::vector<double> runComponent(SpecBin &spectrum, int component,
-	                                        SpectrumMaskType mask);
+	                                        SpectrumMaskType mask,
+	                                        double radiusMask);
 };
 
 #endif

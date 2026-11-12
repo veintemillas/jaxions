@@ -523,6 +523,7 @@ void	PrintMEoptions()
 	printf("    Gaussian                               16 \n");
 	printf("    Diffusion from core top hat            32 \n");
 	printf("    Ball                                   64 \n");
+	printf("    2DCYL VIL + smooth focus excision     128 \n");
 	printf("    Axiton Ball                            512 \n");
 	printf("    Axiton FT                              1024 \n");
 	printf("     --rmask [float]                       Mask radius (for strings in 1/m_s units) [default = 2]\n");

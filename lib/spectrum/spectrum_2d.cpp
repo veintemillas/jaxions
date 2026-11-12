@@ -77,7 +77,8 @@ inline void accumulateZ(double *output, const Float *input, double coefficient,
 template<typename Float>
 std::vector<double> CylindricalSpectrum::runComponent(SpecBin &spectrum,
                                                        int component,
-                                                       SpectrumMaskType mask)
+                                                       SpectrumMaskType mask,
+                                                       double radiusMask)
 {
 	Scalar *field = spectrum.field;
 	if (spectrum.fType != FIELD_SAXION) {
@@ -123,13 +124,21 @@ std::vector<double> CylindricalSpectrum::runComponent(SpecBin &spectrum,
 	const size_t ghosts = field->getNg();
 	const bool firstRadialRank = commRank() == 0;
 	const bool lastRadialRank = commRank() == commSize() - 1;
+	unsigned long long radialOffsetRaw = 0;
+	const unsigned long long localRows = NrLocal;
+	MPI_Exscan(&localRows, &radialOffsetRaw, 1, MPI_UNSIGNED_LONG_LONG,
+		MPI_SUM, MPI_COMM_WORLD);
+	if (firstRadialRank)
+		radialOffsetRaw = 0;
+	const size_t radialOffset = size_t(radialOffsetRaw);
 	LogMsg(VERB_HIGH, "[2Dcyl spectrum] %s transforming %zu local rows",
 		axialGradient ? "DCT-I" : "DST-I", NrLocal);
 	#pragma omp parallel for schedule(static)
 	for (size_t irho = 0; irho < NrLocal; ++irho) {
 		Float *row = m2 + irho*axialStride;
 		const size_t ghostRow = irho + ghosts;
-		auto maskWeight = [mask, scaleFactor] (const std::complex<Float> &center) {
+		auto maskWeight = [mask, scaleFactor, radiusMask, radialOffset, irho]
+		                  (const std::complex<Float> &center, size_t iz) {
 			/* Match the VIL/VIL2 definitions used by the Cartesian builders:
 			 * VIL weights d(theta) by |phi|/R, and VIL2 by |phi|^2/R^2. */
 			switch (mask) {
@@ -137,6 +146,22 @@ std::vector<double> CylindricalSpectrum::runComponent(SpecBin &spectrum,
 					return std::abs(center)/scaleFactor;
 				case SPMASK_VIL2:
 					return std::norm(center)/(scaleFactor*scaleFactor);
+				case SPMASK_VILR2: {
+					const Float vil = std::abs(center)/scaleFactor;
+					if (radiusMask <= 0.0)
+						return vil;
+					/* radiusMask has already been converted by Measureme from
+					 * 1/ms units to lattice-site units. */
+					const double z = double(iz);
+					const double rho = double(radialOffset + irho);
+					const double radius = std::hypot(z, rho);
+					if (radius >= radiusMask)
+						return vil;
+					if (radius == 0.0)
+						return Float(0);
+					const double exponent = radiusMask/radius - 1.0;
+					return vil*Float(std::exp(-exponent*exponent));
+				}
 				default:
 					return Float(1);
 			}
@@ -154,18 +179,18 @@ std::vector<double> CylindricalSpectrum::runComponent(SpecBin &spectrum,
 				const auto phi1 = mWithGhosts[ghostRow*Nz + 1];
 				const auto endpoint = mWithGhosts[ghostRow*Nz + Nz - 1];
 				const auto inside = mWithGhosts[ghostRow*Nz + Nz - 2];
-			row[0] = maskWeight(phi0)*scaleFactor*quotient(phi0, phi1 - std::conj(phi1))/
+			row[0] = maskWeight(phi0, 0)*scaleFactor*quotient(phi0, phi1 - std::conj(phi1))/
 				Float(2*delta);
 				for (size_t iz = 1; iz + 1 < Nz; ++iz) {
 					const auto center = mWithGhosts[ghostRow*Nz + iz];
 					const auto plus = mWithGhosts[ghostRow*Nz + iz + 1];
 				const auto difference = plus -
 					mWithGhosts[ghostRow*Nz + iz - 1];
-				row[iz] = maskWeight(center)*scaleFactor*quotient(center, difference)/Float(2*delta);
+				row[iz] = maskWeight(center, iz)*scaleFactor*quotient(center, difference)/Float(2*delta);
 			}
 				/* Match the propagator's open upper-z boundary: extend the
 				 * endpoint smoothly instead of imposing conjugate reflection. */
-				row[Nz - 1] = maskWeight(endpoint)*scaleFactor*quotient(endpoint,
+				row[Nz - 1] = maskWeight(endpoint, Nz - 1)*scaleFactor*quotient(endpoint,
 					endpoint - inside)/Float(2*delta);
 			continue;
 		}
@@ -183,7 +208,7 @@ std::vector<double> CylindricalSpectrum::runComponent(SpecBin &spectrum,
 					const auto outside = lastRadialRank && irho + 1 == NrLocal
 						? center /* even reflection about rho=NrGlobal-1/2 */
 						: mWithGhosts[(ghostRow + 1)*Nz + iz];
-					row[iz - 1] = maskWeight(center)*scaleFactor*quotient(center, outside - inside)/
+					row[iz - 1] = maskWeight(center, iz)*scaleFactor*quotient(center, outside - inside)/
 						Float(2*delta);
 				}
 			} else {
@@ -194,7 +219,7 @@ std::vector<double> CylindricalSpectrum::runComponent(SpecBin &spectrum,
 				const Float mod2 = phir*phir + phii*phii;
 				const Float angularVelocity = vi*phir - vr*phii;
 				const std::complex<Float> center(phir, phii);
-				row[iz - 1] = maskWeight(center)*scaleFactor*(mod2 > Float(0)
+				row[iz - 1] = maskWeight(center, iz)*scaleFactor*(mod2 > Float(0)
 					? angularVelocity/mod2 : angularVelocity);
 			}
 		}
@@ -638,7 +663,8 @@ void CylindricalSpectrum::modeData(SpecBin &spectrum)
 		MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 }
 
-void CylindricalSpectrum::nRun(SpecBin &spectrum, SpectrumMaskType mask, nRunType nrt)
+void CylindricalSpectrum::nRun(SpecBin &spectrum, SpectrumMaskType mask, nRunType nrt,
+                              double radiusMask)
 {
 	/* Cylindrical derivatives and transforms require explicit contiguous
 	 * (rho,z) rows.  Enforce that layout at the point of use, independently
@@ -648,7 +674,8 @@ void CylindricalSpectrum::nRun(SpecBin &spectrum, SpectrumMaskType mask, nRunTyp
 		unfold(UNFOLD_ALL);
 	}
 
-	if (mask != SPMASK_FLAT && mask != SPMASK_VIL && mask != SPMASK_VIL2) {
+	if (mask != SPMASK_FLAT && mask != SPMASK_VIL && mask != SPMASK_VIL2 &&
+	    mask != SPMASK_VILR2) {
 		LogError("[2Dcyl spectrum] Requested mask is not implemented.");
 		return;
 	}
@@ -661,20 +688,20 @@ void CylindricalSpectrum::nRun(SpecBin &spectrum, SpectrumMaskType mask, nRunTyp
 	switch (spectrum.fPrec) {
 		case FIELD_SINGLE:
 			if (nrt & NRUN_K)
-				spectrum.binK = runComponent<float>(spectrum, CYL_KINETIC, mask);
+				spectrum.binK = runComponent<float>(spectrum, CYL_KINETIC, mask, radiusMask);
 			if (nrt & NRUN_G) {
-				spectrum.binG = runComponent<float>(spectrum, CYL_GRADIENT_Z, mask);
-				const auto radial = runComponent<float>(spectrum, CYL_GRADIENT_RHO, mask);
+				spectrum.binG = runComponent<float>(spectrum, CYL_GRADIENT_Z, mask, radiusMask);
+				const auto radial = runComponent<float>(spectrum, CYL_GRADIENT_RHO, mask, radiusMask);
 				for (size_t bin = 0; bin < spectrum.binG.size(); ++bin)
 					spectrum.binG[bin] += radial[bin];
 			}
 			break;
 		case FIELD_DOUBLE:
 			if (nrt & NRUN_K)
-				spectrum.binK = runComponent<double>(spectrum, CYL_KINETIC, mask);
+				spectrum.binK = runComponent<double>(spectrum, CYL_KINETIC, mask, radiusMask);
 			if (nrt & NRUN_G) {
-				spectrum.binG = runComponent<double>(spectrum, CYL_GRADIENT_Z, mask);
-				const auto radial = runComponent<double>(spectrum, CYL_GRADIENT_RHO, mask);
+				spectrum.binG = runComponent<double>(spectrum, CYL_GRADIENT_Z, mask, radiusMask);
+				const auto radial = runComponent<double>(spectrum, CYL_GRADIENT_RHO, mask, radiusMask);
 				for (size_t bin = 0; bin < spectrum.binG.size(); ++bin)
 					spectrum.binG[bin] += radial[bin];
 			}

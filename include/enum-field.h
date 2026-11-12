@@ -639,6 +639,7 @@
 			SPMASK_GAUS	= 16,
 			SPMASK_DIFF	= 32,
 			SPMASK_BALL	= 64,
+			SPMASK_VILR2	= 128, // 2DCYL VIL times smooth focus excision inside rmask
 
 			SPMASK_SAXI	= 256,
 
