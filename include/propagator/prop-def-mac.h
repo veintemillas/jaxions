@@ -11,6 +11,19 @@
 		prop = std::make_unique<PT<x>>		(field, propclass);	\
 		break;
 
+	#ifdef USE_2DCYL
+	/* The cylindrical loop executable uses massless axions, the standard PQ
+	 * potential and full saxion evolution.  Avoid instantiating dozens of
+	 * unused potential/evolution variants in the exceptionally large
+	 * propagator translation unit. */
+	#define DEFALLPROPTEM(aPT)  \
+	switch (pot) {               \
+		CASE(aPT,V_QCD0_PQ1)       \
+	 default:                    \
+	 LogError ("[2DCYL] Unsupported VqcdType %d; this build provides only V_QCD0_PQ1",pot); \
+	 break;                      \
+	}
+	#else
 	#define DEFALLPROPTEM(aPT)  \
 	switch (pot) {     \
 		CASE(aPT,V_QCD0_PQ1) \
@@ -52,6 +65,7 @@
 	 LogError ("Error: unrecognized/uninitialised VqcdType %d ",pot); \
 	 break; \
 	}
+	#endif
 
 
 
@@ -130,6 +144,10 @@ fprintf(stderr, "after kernel sync\n"); fflush(stderr);\
 	CAZ3_GPU(preci,qcds,PQ1)  \
 	CAZ3_GPU(preci,qcds,PQ2)
 
+	#ifdef USE_2DCYL
+	#define DEFALLPROPTEM_K_GPU(preci)  \
+	PK_GPU(preci,QCD0_PQ1)
+	#else
 	#define DEFALLPROPTEM_K_GPU(preci)  \
 	CAZ2_GPU(preci,QCD0) \
 	CAZ2_GPU(preci,QCD1) \
@@ -137,6 +155,7 @@ fprintf(stderr, "after kernel sync\n"); fflush(stderr);\
 	CAZ2_GPU(preci,QCD2) \
 	CAZ2_GPU(preci,QCDL) \
 	CAZ2_GPU(preci,QCDC)
+	#endif
 
 
 	#define UVK_GPU(preci,X)  \
@@ -156,6 +175,10 @@ fprintf(stderr, "after kernel sync\n"); fflush(stderr);\
 	UCAZ3_GPU(preci,qcds,PQ1)  \
 	UCAZ3_GPU(preci,qcds,PQ2)
 
+	#ifdef USE_2DCYL
+	#define DEFALLPROPTEM_U_GPU(preci)  \
+	UVK_GPU(preci,QCD0_PQ1)
+	#else
 	#define DEFALLPROPTEM_U_GPU(preci)  \
 	UCAZ2_GPU(preci,QCD0) \
 	UCAZ2_GPU(preci,QCD1) \
@@ -163,6 +186,7 @@ fprintf(stderr, "after kernel sync\n"); fflush(stderr);\
 	UCAZ2_GPU(preci,QCD2) \
 	UCAZ2_GPU(preci,QCDL) \
 	UCAZ2_GPU(preci,QCDC)
+	#endif
 
 
 
