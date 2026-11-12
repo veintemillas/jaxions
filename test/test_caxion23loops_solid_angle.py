@@ -57,6 +57,16 @@ class CircularDiskSolidAngleTest(unittest.TestCase):
         self.assertAlmostEqual(np.hypot(*phi[0, int(radius)]), 0.0,
                                places=12)
 
+    def test_axial_rescaling_is_literal_z_over_scale(self):
+        radius = 16.0
+        scale = 2.0
+        scaled = loops.thetaics_solid_angle(33, 9, radius, z_scale=scale)
+        reference = loops.thetaics_solid_angle(33, 9, radius)
+        np.testing.assert_allclose(scaled[2::2], reference[1:5],
+                                   rtol=2e-13, atol=2e-13)
+        with self.assertRaises(ValueError):
+            loops.thetaics_solid_angle(8, 8, radius, z_scale=0.0)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -132,7 +132,7 @@ def simu(R, msa, N, Ng=2, Np=1, omp=1, plota=False, rescale=1, n_save=200,
          rho_cutoff=None, z_cutoff=None, rho_center=0.0, z_center=None,
          theta_taper_margin=None, theta_taper_width=2.0,
          theta_taper_rho_margin=None, theta_taper_rho_width=None,
-         theta_method='solid_angle'):
+         theta_method='solid_angle', solid_angle_z_scale=1.0):
     '''simu(R, msa, N, Ng=2, Np=1, omp=1, plota=False, rescale=1, n_save=200,
             gpu=False, verb=0, options='', outdir=None)
 
@@ -173,6 +173,7 @@ def simu(R, msa, N, Ng=2, Np=1, omp=1, plota=False, rescale=1, n_save=200,
     theta_taper_rho_margin : optional tanh midpoint distance from outer rho
     theta_taper_rho_width : outer-rho tanh width; defaults to z taper width
     theta_method : 'solid_angle' (default) or legacy 'bfield'
+    solid_angle_z_scale : evaluate the solid-angle phase at z/S (default 1)
     '''
     if plota:
         print('Simulation')
@@ -191,7 +192,8 @@ def simu(R, msa, N, Ng=2, Np=1, omp=1, plota=False, rescale=1, n_save=200,
 
     if ic == 'loop':
         theta = thetaics(N_create, Nz_create, R_create,
-                         plota=plota, readIC=True, method=theta_method)
+                         plota=plota, readIC=True, method=theta_method,
+                         solid_angle_z_scale=solid_angle_z_scale)
         if theta_taper_margin is not None or theta_taper_rho_margin is not None:
             theta = taper_theta_boundaries(
                 theta, z_margin=theta_taper_margin,
@@ -321,8 +323,14 @@ def run_jax(JAXI, Np=1, omp=1, r_file='run.sh', o_file='log-con.txt'):
         export OMP_NUM_THREADS=%d
         mpirun -np %d caxion3d %s > %s 2>&1
         ''' % (omp, Np, JAXI, o_file))
-    subprocess.run('chmod u+x %s' % r_file, shell=True, capture_output=True, text=True)
-    subprocess.run('./%s'           % r_file, shell=True, capture_output=True, text=True)
+    subprocess.run('chmod u+x %s' % r_file, shell=True, check=True,
+                   capture_output=True, text=True)
+    result = subprocess.run('./%s' % r_file, shell=True,
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(
+            '%s failed with exit code %d; inspect %s' %
+            (r_file, result.returncode, o_file))
 
 
 def create_jax(JAXI, Np=1, omp=1):
@@ -412,7 +420,8 @@ def simu_slurm(R, msa, N, Ng=2, Np=None, omp=None, plota=False, rescale=1,
                amr=1.0, launcher='srun', executable='caxion3d',
                launcher_options=None, theta_taper_margin=None,
                theta_taper_width=2.0, theta_taper_rho_margin=None,
-               theta_taper_rho_width=None, theta_method='solid_angle'):
+               theta_taper_rho_width=None, theta_method='solid_angle',
+               solid_angle_z_scale=1.0):
     '''Run the full caxion3d workflow inside a Slurm job allocation.
 
     Unlike simu(), this function does not create create.sh or run.sh.
@@ -441,7 +450,8 @@ def simu_slurm(R, msa, N, Ng=2, Np=None, omp=None, plota=False, rescale=1,
               N_create, Nz_create, R_create, msa_create)
 
     theta = thetaics(N_create, Nz_create, R_create, plota=plota,
-                     readIC=True, method=theta_method)
+                     readIC=True, method=theta_method,
+                     solid_angle_z_scale=solid_angle_z_scale)
     if theta_taper_margin is not None or theta_taper_rho_margin is not None:
         theta = taper_theta_boundaries(
             theta, z_margin=theta_taper_margin,
@@ -520,7 +530,8 @@ def simu_slurm_streaming(R, msa, N, Ng=2, Np=None, omp=None, plota=False,
                          outdir=None, Nz=-1, amr=1.0, launcher='srun',
                          executable='caxion3d', launcher_options=None,
                          ic_block_rho=128, calculate=True, n=0,
-                         theta_method='solid_angle'):
+                         theta_method='solid_angle',
+                         solid_angle_z_scale=1.0):
     '''Run the Slurm workflow with streaming IC generation.'''
     if plota:
         print('Simulation',flush=True)
@@ -556,7 +567,8 @@ def simu_slurm_streaming(R, msa, N, Ng=2, Np=None, omp=None, plota=False,
                         R=R_create, msa=msa_create,
                         block_rho=ic_block_rho,
                         plota=plota, calculate=calculate, n=n,
-                        theta_method=theta_method)
+                        theta_method=theta_method,
+                        solid_angle_z_scale=solid_angle_z_scale)
 
     if plota:
         print('Run jaxions', N, R, msa, flush=True)
@@ -623,11 +635,14 @@ def copyics(phi, filename='out/m/axion.00000', n=0):
 def write_ics_streaming(filename, nrh, nz, R, msa, block_rho=128,
                         threshold=10, table_file='aux/tableszetat1t2_4.pkl',
                         plota=False, calculate=True, n=0,
-                        theta_method='solid_angle'):
+                        theta_method='solid_angle',
+                        solid_angle_z_scale=1.0):
     '''Write loop ICs to a jaxions HDF5 file in rho blocks.
 
     This avoids keeping full theta and phi arrays in memory at the same time.
     '''
+    if not np.isfinite(solid_angle_z_scale) or solid_angle_z_scale <= 0:
+        raise ValueError('solid_angle_z_scale must be finite and positive')
     z = np.arange(nz, dtype=np.float64)
     rh_all = np.arange(nrh, dtype=np.float64)
 
@@ -686,7 +701,8 @@ def write_ics_streaming(filename, nrh, nz, R, msa, block_rho=128,
             rh = np.arange(r0, r1, dtype=np.float64)
 
             if theta_method == 'solid_angle':
-                theta = 0.5 * solid_angle_disk(rh[None, :], z[:, None], R)
+                theta = 0.5 * solid_angle_disk(
+                    rh[None, :], z[:, None] / solid_angle_z_scale, R)
             else:
                 B = Bz_values(rh, z)
                 increments = 0.5 * (B[:-1, :] + B[1:, :])
@@ -1149,9 +1165,12 @@ def solid_angle_disk(rho, z, R):
     return np.clip(omega, 0.0, 2.0 * np.pi)
 
 
-def thetaics_solid_angle(nrh, nz, R, block_rho=256, plota=False):
-    '''Create theta=Omega/2 from the analytic circular-disk solid angle.'''
-    z = np.arange(nz, dtype=float)[:, None]
+def thetaics_solid_angle(nrh, nz, R, block_rho=256, plota=False,
+                         z_scale=1.0):
+    '''Create theta(rho,z)=Omega(rho,z/z_scale)/2 for a circular disk.'''
+    if not np.isfinite(z_scale) or z_scale <= 0:
+        raise ValueError('z_scale must be finite and positive')
+    z = (np.arange(nz, dtype=float) / z_scale)[:, None]
     theta = np.empty((nz, nrh), dtype=float)
     for r0 in range(0, nrh, block_rho):
         r1 = min(r0 + block_rho, nrh)
@@ -1169,10 +1188,14 @@ def thetaics_solid_angle(nrh, nz, R, block_rho=256, plota=False):
     return theta
 
 
-def thetaics(nrh, nz, R, plota=False, readIC=True, method='solid_angle'):
+def thetaics(nrh, nz, R, plota=False, readIC=True, method='solid_angle',
+             solid_angle_z_scale=1.0):
     '''Create the loop phase using solid angle (default) or legacy B field.'''
     if method == 'solid_angle':
-        return thetaics_solid_angle(nrh, nz, R, plota=plota)
+        return thetaics_solid_angle(nrh, nz, R, plota=plota,
+                                    z_scale=solid_angle_z_scale)
+    if solid_angle_z_scale != 1.0:
+        raise ValueError('solid_angle_z_scale applies only to solid-angle ICs')
     if method == 'bfield':
         return thetaics_bfield(nrh, nz, R, plota=plota, readIC=readIC)
     raise ValueError("theta method must be 'solid_angle' or 'bfield'")
