@@ -127,11 +127,16 @@ StringData	strings	(Scalar *field)
 		pelotas(FIELD_MV, FFT_BCK); // BCK is to send to position space transposed in
 	}
 
+	/* The generic CPU string kernels consume the folded SAXION layout.
+	 * The dedicated 2DCYL kernel checks its input layout itself and consumes
+	 * the unfolded field, so do not pre-fold cylindrical configurations. */
+#ifndef USE_2DCYL
 	if	(!field->Folded() && field->Device() == DEV_CPU && !(field->Field() & FIELD_AXION))
 	{
 		Folder	munge(field);
 		munge(FOLD_ALL);
 	}
+#endif
 
 	prof.start();
 

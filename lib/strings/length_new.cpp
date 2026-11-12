@@ -1347,10 +1347,10 @@ StringLoopParms stringlength3_2D(Scalar *field, StringData strDen)
 		slp.stringdata.strDeng = slp.stringdata.strGam;
 	}
 
-	if (wasFolded) {
-		Folder refold(field);
-		refold(FOLD_ALL);
-	}
+	/* 2DCYL evolution and the other 2D measurement consumers use the
+	 * unfolded layout.  Do not restore an incoming folded state here:
+	 * doing so leaves the propagator reading folded data after --strmeas 8
+	 * and produces the characteristic lattice comb and spurious strings. */
 
 	return slp;
 }

@@ -165,11 +165,16 @@ void	energy	(Scalar *field, void *eRes, const EnType emap, const double shift)
 
 	auto	eDark = std::make_unique<Energy>(field, LL, dlta, eTmp, pot, shift, emap);
 
+	/* The Cartesian SIMD energy kernels consume the folded layout.  The
+	 * scalar 2DCYL kernel instead requests the unfolded layout in energyCpu(),
+	 * where its direct idx +/- neighbour addressing is defined. */
+#ifndef USE_2DCYL
 	if	(!field->Folded())
 	{
 		Folder	munge(field);
 		munge(FOLD_ALL);
 	}
+#endif
 
 	field->exchangeGhosts(FIELD_M);
 
@@ -200,7 +205,7 @@ void	energy	(Scalar *field, void *eRes, const EnType emap, const double shift)
 	trackFree(eTmp);
 
 	const double Vt  = 1./(field->TotalSize());
-	const double Vt2 = 1./( static_cast<double*>(eRes)[22] );
+	const double Vt2 = (static_cast<double*>(eRes)[22] > 0.) ? 1./( static_cast<double*>(eRes)[22] ) : 0.;
 	const double mi  = 1.*( static_cast<double*>(eRes)[22] );
 
 	#pragma unroll

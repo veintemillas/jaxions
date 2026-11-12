@@ -1,7 +1,9 @@
 #include<cstdio>
 #include<cmath>
 #include"scalar/scalarField.h"
+#include"scalar/folder.h"
 #include"enum-field.h"
+#include"comms/comms.h"
 //#include"scalar/varNQCD.h"
 
 #include "utils/triSimd.h"
@@ -25,6 +27,289 @@
 		#define	Align 32
 		#define	_PREFIX_ _mm256
 	#endif
+#endif
+
+#ifdef USE_2DCYL
+template<typename Float, const VqcdType VQcd, const EnType emask>
+static void energyKernelXeon2DcylTyped(const Float * __restrict__ m,
+				       const Float * __restrict__ v,
+				       Float * __restrict__ m2,
+				       PropParms ppar, Scalar *fieldo,
+				       double * __restrict__ eRes,
+				       const double shift)
+{
+	const size_t NN = ppar.Ng;
+	const size_t Nx = ppar.Lx;
+	const size_t Nz = ppar.Lz;
+	const size_t Tz = ppar.Tz;
+	const size_t Sf = Nx;
+	const size_t Vo = ppar.Vo;
+	const size_t Vf = ppar.Vf;
+	const size_t Vt = ppar.Vt;
+
+	const double R      = ppar.R;
+	const double o2     = ppar.ood2a/(R*R);
+	const double aMass2 = ppar.massA2/(R*R);
+	const double LL     = ppar.lambda/(R*R);
+	const double Rpct   = ppar.Rpp;
+	const double iR2    = 1.0/(R*R);
+	const double iz     = 1.0/R;
+	const double iz2    = iz*iz;
+	const double zQ     = aMass2*R*R;
+	const double lZ     = 0.25*LL*R*R;
+
+	const char *strdaa = static_cast<const char *>(fieldo->sData());
+	const size_t localR0 = static_cast<size_t>(commRank())*Nz;
+	const double totalSites = static_cast<double>(fieldo->TotalSize());
+	/* For the nearest-neighbour cylindrical operator the axis row is
+	 * self-adjoint with the discrete volume weight w(0)=1/8, w(r)=r.
+	 * Higher-order axis closures currently have no compatible diagonal
+	 * weight, so retain their previous continuum-point weight w(0)=0. */
+	const double axisWeight = (NN == 1) ? 0.125 : 0.0;
+	const double weightTot = (static_cast<double>(Nx) - 0.5)*
+		(0.5*static_cast<double>(Tz)*static_cast<double>(Tz - 1) + axisWeight);
+	const double weightNorm = (weightTot > 0.0) ? totalSites/weightTot : 0.0;
+
+	double Vrho = 0., Vth = 0., Krho = 0., Kth = 0., Gxrho = 0., Gxth = 0., Gyrho = 0., Gyth = 0., Gzrho = 0., Gzth = 0.;
+	double VrhoM = 0., VthM = 0., KrhoM = 0., KthM = 0., GxrhoM = 0., GxthM = 0., GyrhoM = 0., GythM = 0., GzrhoM = 0., GzthM = 0.;
+	double Rrho = 0., RrhoM = 0., nummask = 0.;
+
+	auto loadPhi = [=](const size_t idx, double &re, double &im) {
+		const size_t i2 = idx << 1;
+		re = static_cast<double>(m[i2]);
+		im = static_cast<double>(m[i2 + 1]);
+	};
+
+	auto phaseGrad = [](const double re, const double im, const double dre, const double dim,
+			    double &grho, double &gtheta) {
+		const double mod2 = re*re + im*im;
+		if (mod2 == 0.0) {
+			grho = 0.0;
+			gtheta = 0.0;
+			return;
+		}
+		grho   = (dre*re + dim*im)/mod2;
+		gtheta = (dre*im - dim*re)/mod2;
+	};
+
+	#pragma omp parallel for schedule(static) reduction(+:Vrho,Vth,Krho,Kth,Gxrho,Gxth,Gyrho,Gyth,Gzrho,Gzth,VrhoM,VthM,KrhoM,KthM,GxrhoM,GxthM,GyrhoM,GythM,GzrhoM,GzthM,Rrho,RrhoM,nummask)
+	for (size_t idx = Vo; idx < Vf; idx++) {
+		const size_t local = idx - NN*Sf;
+		const size_t rLoc = local/Nx;
+		const size_t x = local - rLoc*Nx;
+		const size_t rGlob = localR0 + rLoc;
+		const double radialWeight = (rGlob == 0) ? axisWeight : static_cast<double>(rGlob);
+		/* z=0 is a reflection plane.  The even (real) field has
+		 * L(0,1)=2 L(1,0), hence the endpoint quadrature weight is 1/2. */
+		const double zWeight = (x == 0) ? 0.5 : 1.0;
+		const double weight = radialWeight*zWeight;
+
+		const bool masked = (emask & EN_MASK) && (strdaa != nullptr) && (strdaa[local] & STRING_MASK);
+		if ((emask == EN_MASK) && !masked)
+			continue;
+		if ((emask == EN_MAPMASK) && !masked) {
+			m2[local] = 0;
+			m2[local + Vt] = 0;
+			continue;
+		}
+
+		double re, im;
+		loadPhi(idx, re, im);
+		const double fieldMod2 = re*re + im*im;
+		const bool exactCore = (fieldMod2 == 0.0);
+
+		double gxrho = 0.0, gxth = 0.0;
+		double gzrhoW = 0.0, gzthW = 0.0;
+		double gxrhoDirect = 0.0, gzrhoWDirect = 0.0;
+
+		for (size_t nv = 1; nv <= NN; nv++) {
+			const double lapC = ppar.PC[nv - 1];
+			double reMx, imMx, rePx, imPx;
+			if (x < nv) {
+				const size_t xRef = nv - x;
+				loadPhi(idx - x + xRef, reMx, imMx);
+				imMx = -imMx;
+			} else {
+				loadPhi(idx - nv, reMx, imMx);
+			}
+
+			if (x + nv < Nx) {
+				loadPhi(idx + nv, rePx, imPx);
+			} else {
+				rePx = re;
+				imPx = im;
+			}
+
+			double rgp, thp, rgm, thm;
+			phaseGrad(re, im, rePx - re, imPx - im, rgp, thp);
+			phaseGrad(re, im, re - reMx, im - imMx, rgm, thm);
+			gxrho += lapC*(rgp*rgp + rgm*rgm);
+			gxth  += lapC*(thp*thp + thm*thm);
+			if (exactCore)
+				gxrhoDirect += lapC*((rePx-re)*(rePx-re) + (imPx-im)*(imPx-im) +
+				                         (re-reMx)*(re-reMx) + (im-imMx)*(im-imMx));
+
+			double rePr, imPr, reMr, imMr;
+			if (rGlob + nv < Tz) {
+				loadPhi(idx + nv*Sf, rePr, imPr);
+			} else {
+				const size_t rhoRef = 2*Tz - 1 - (rGlob + nv);
+				if (rhoRef >= localR0 && rhoRef < localR0 + Nz)
+					loadPhi(NN*Sf + (rhoRef - localR0)*Nx + x, rePr, imPr);
+				else {
+					rePr = re;
+					imPr = im;
+				}
+			}
+
+			if (rGlob >= nv) {
+				loadPhi(idx - nv*Sf, reMr, imMr);
+			} else {
+				loadPhi(idx - rLoc*Sf + (nv - rGlob)*Sf, reMr, imMr);
+			}
+
+			phaseGrad(re, im, rePr - re, imPr - im, rgp, thp);
+			phaseGrad(re, im, re - reMr, im - imMr, rgm, thm);
+			const double tP = lapC*(rgp*rgp);
+			const double aP = lapC*(thp*thp);
+			const double tM = lapC*(rgm*rgm);
+			const double aM = lapC*(thm*thm);
+			const double fP = (rGlob + nv < Tz) ? (static_cast<double>(rGlob) + 0.5*static_cast<double>(nv)) : 0.0;
+			const double fM = (rGlob >= nv) ? (static_cast<double>(rGlob) - 0.5*static_cast<double>(nv)) : 0.0;
+			gzrhoW += fP*tP + fM*tM;
+			gzthW  += fP*aP + fM*aM;
+			if (exactCore)
+				gzrhoWDirect += lapC*(fP*((rePr-re)*(rePr-re) + (imPr-im)*(imPr-im)) +
+				                          fM*((re-reMr)*(re-reMr) + (im-imMr)*(im-imMr)));
+		}
+
+		const size_t v2 = (idx - NN*Sf) << 1;
+		const double vre = static_cast<double>(v[v2]);
+		const double vim = static_cast<double>(v[v2 + 1]);
+		double vrho, vtheta;
+		phaseGrad(re, im, vre, vim, vrho, vtheta);
+		vtheta -= Rpct*iz;
+		const double krhoDirect = exactCore ? vre*vre + vim*vim : 0.0;
+
+		const double mod = fieldMod2*iz2;
+		const double tGxrho = mod*gxrho + iz2*gxrhoDirect;
+		const double tGxth  = mod*gxth;
+		const double tGzrhoW = mod*gzrhoW + iz2*gzrhoWDirect;
+		const double tGzthW  = mod*gzthW;
+		const double tKrho  = mod*vrho*vrho + iz2*krhoDirect;
+		const double tKth   = mod*vtheta*vtheta;
+
+		const double sre = re - shift;
+		const double sim = im;
+		const double smod2 = sre*sre + sim*sim;
+		const double rho2 = smod2*iz2;
+		const double rho = std::sqrt(rho2);
+
+		double pq;
+		switch (VQcd & V_PQ) {
+			case V_PQ2:
+				pq = (rho2*rho2 - 1.0)*(rho2*rho2 - 1.0);
+			break;
+			case V_PQ3:
+			{
+				const double pq1 = (rho2 - 1.0)*(rho2 - 1.0);
+				const double pq3 = 4.0*(rho - 1.0)*(rho - 1.0);
+				pq = (rho2 >= 1.0) ? pq3 : pq1;
+			}
+			break;
+			default:
+			case V_PQ1:
+				pq = (rho2 - 1.0)*(rho2 - 1.0);
+			break;
+		}
+
+		double qcd = 0.0;
+		if (smod2 > 0.0) {
+			switch (VQcd & V_QCD) {
+				case V_QCDV:
+					qcd = 0.5*((1.0 - sre*iz)*(1.0 - sre*iz) + (sim*iz)*(sim*iz));
+				break;
+				case V_QCD2:
+					qcd = 0.5*(1.0 - (sim*sim)/smod2);
+				break;
+				case V_QCD1:
+				case V_QCDC:
+					qcd = 1.0 - sim/std::sqrt(smod2);
+				break;
+				default:
+				case V_QCDL:
+				case V_QCD0:
+					qcd = 0.0;
+				break;
+			}
+		}
+
+		if (emask & EN_MAP) {
+			const double mapWeight = (emask == EN_MAPMASK) ? (masked ? weight : 0.0) : weight;
+			m2[local]      = static_cast<Float>(mapWeight*(0.5*iR2*tKth + o2*tGxth + zQ*qcd) + o2*zWeight*tGzthW);
+			m2[local + Vt] = static_cast<Float>(mapWeight*(0.5*iR2*tKrho + o2*tGxrho + lZ*pq) + o2*zWeight*tGzrhoW);
+		}
+
+		if (emask & EN_ENE) {
+			const double w = weight*weightNorm;
+			Gxrho += w*tGxrho; Gxth += w*tGxth;
+			Gzrho += weightNorm*zWeight*tGzrhoW; Gzth += weightNorm*zWeight*tGzthW;
+			Vrho  += w*pq;     Vth  += w*qcd;
+			Krho  += w*tKrho;  Kth  += w*tKth;
+			Rrho  += w*rho;
+		}
+
+		if ((emask & EN_MASK) && masked) {
+			const double w = weight;
+			GxrhoM += w*tGxrho; GxthM += w*tGxth;
+			GzrhoM += zWeight*tGzrhoW; GzthM += zWeight*tGzthW;
+			VrhoM  += w*pq;     VthM  += w*qcd;
+			KrhoM  += w*tKrho;  KthM  += w*tKth;
+			RrhoM  += w*rho;
+			nummask += w;
+		}
+	}
+
+	eRes[RH_GRX] = Gxrho*o2;
+	eRes[TH_GRX] = Gxth *o2;
+	eRes[RH_GRY] = Gyrho*o2;
+	eRes[TH_GRY] = Gyth *o2;
+	eRes[RH_GRZ] = Gzrho*o2;
+	eRes[TH_GRZ] = Gzth *o2;
+	eRes[RH_POT] = Vrho *lZ;
+	eRes[TH_POT] = Vth  *zQ;
+	eRes[RH_KIN] = Krho *.5*iR2;
+	eRes[TH_KIN] = Kth  *.5*iR2;
+	eRes[RH_RHO] = Rrho;
+
+	eRes[RH_GRXM] = GxrhoM*o2;
+	eRes[TH_GRXM] = GxthM *o2;
+	eRes[RH_GRYM] = GyrhoM*o2;
+	eRes[TH_GRYM] = GythM *o2;
+	eRes[RH_GRZM] = GzrhoM*o2;
+	eRes[TH_GRZM] = GzthM *o2;
+	eRes[RH_POTM] = VrhoM *lZ;
+	eRes[TH_POTM] = VthM  *zQ;
+	eRes[RH_KINM] = KrhoM *.5*iR2;
+	eRes[TH_KINM] = KthM  *.5*iR2;
+	eRes[RH_RHOM] = RrhoM;
+	eRes[MM_NUMM] = nummask;
+}
+
+template<const VqcdType VQcd, const EnType emask>
+static void energyKernelXeon2Dcyl(const void * __restrict__ m_, const void * __restrict__ v_,
+				  void * __restrict__ m2_, PropParms ppar, Scalar *fieldo,
+				  void * __restrict__ eRes_, const double shift)
+{
+	if (fieldo->Precision() == FIELD_DOUBLE)
+		energyKernelXeon2DcylTyped<double,VQcd,emask>(
+			static_cast<const double *>(m_), static_cast<const double *>(v_),
+			static_cast<double *>(m2_), ppar, fieldo, static_cast<double *>(eRes_), shift);
+	else
+		energyKernelXeon2DcylTyped<float,VQcd,emask>(
+			static_cast<const float *>(m_), static_cast<const float *>(v_),
+			static_cast<float *>(m2_), ppar, fieldo, static_cast<double *>(eRes_), shift);
+}
 #endif
 
 template<const VqcdType VQcd, const EnType emask>
@@ -1340,10 +1625,23 @@ if (emask & EN_ENE){
 
 void	energyCpu	(Scalar *field, const double delta2, const double LL, const double aMass2, void *eRes, const double shift, const VqcdType VQcd, const EnType mapmask)
 {
+#ifdef USE_2DCYL
+	/* The cylindrical kernel uses ordinary interleaved (rho,z) indexing.
+	 * Measurements may arrive folded from another CPU routine, so establish
+	 * the layout required by this kernel before addressing neighbours. */
+	if (field->Folded()) {
+		Folder munge(field);
+		munge(UNFOLD_ALL);
+	}
+#endif
+
 	PropParms ppar; /*R, ood2, LL, aMass2, Lx, Lz, Vo, Vf, field, eRes, shift*/
 	ppar.Ng     = field->getNg();
 	ppar.Lx     = field->Length();;
 	ppar.Lz     = field->Depth();;
+	ppar.Tz     = field->TotalDepth();
+	ppar.PC     = field->getCO();
+	ppar.PCp    = field->getCOp();
 	ppar.R      = *field->RV();
 	ppar.frw    = field->BckGnd()->Frw();
 
@@ -1379,6 +1677,14 @@ LogMsg(VERB_HIGH,"[eCpu] Called %d and SD status contains MASK %d",mapmask, ( fi
 case ene: \
 	energyKernelXeon<pote,ene>(field->mCpu(), field->vCpu(), field->m2Cpu(), ppar, field, eRes, shift); \
 break;
+
+#ifdef USE_2DCYL
+#undef CASE_
+#define CASE_(pote,ene) \
+case ene: \
+	energyKernelXeon2Dcyl<pote,ene>(field->mCpu(), field->vCpu(), field->m2Cpu(), ppar, field, eRes, shift); \
+break;
+#endif
 
 #define CASE_MULTIE_(pote2) \
 switch (mapmask){ \
@@ -1458,6 +1764,15 @@ case ene: \
 case ene2: \
 	energyKernelXeon<pote,ene>(field->mCpu(), field->vCpu(), field->m2Cpu(), ppar, field, eRes, shift); \
 break;
+
+#ifdef USE_2DCYL
+#undef CASE2_
+#define CASE2_(pote,ene, ene2) \
+case ene: \
+case ene2: \
+	energyKernelXeon2Dcyl<pote,ene>(field->mCpu(), field->vCpu(), field->m2Cpu(), ppar, field, eRes, shift); \
+break;
+#endif
 
 #define CASE2_MULTIE_(pote2) \
 switch (mapmask){ \
