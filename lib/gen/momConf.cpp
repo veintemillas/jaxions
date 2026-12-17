@@ -14,11 +14,12 @@
 #include "comms/comms.h"
 #include "utils/parse.h"
 #include "gsl/gsl_sf_bessel.h"
+#include "gen/kmfunctions.h"
 
 using namespace std;
 
 template<typename Float, MomConfType Moco>
-void	momXeon (complex<Float> * __restrict__ fM, complex<Float> * __restrict__ fV, const MomParms mopa, const size_t Lx, const size_t Lz, const size_t Tz, const size_t S, const size_t V)
+void	momXeon (complex<Float> * __restrict__ fM, complex<Float> * __restrict__ fV, const MomParms &mopa, const size_t Lx, const size_t Lz, const size_t Tz, const size_t S, const size_t V)
 {
 	size_t        kMax  = mopa.kMax;
 	double        kCrat  = mopa.kCrt;
@@ -30,30 +31,51 @@ void	momXeon (complex<Float> * __restrict__ fM, complex<Float> * __restrict__ fV
 	else
 		LogMsg(VERB_NORMAL,"[momXeon] non-random momenta (fixed with --norandommom or others...)");
 
-	std::vector<double> 	mm = mopa.mfttab;
-	std::vector<double> 	vv = mopa.vfttab;
+	const std::vector<double> &mm = mopa.mfttab;
+	const std::vector<double> &vv = mopa.vfttab;
 	const bool evolvedModes = !vv.empty();
+	const bool gravityModes = Moco == MOM_KM && mopa.gp != nullptr && mopa.gpp != nullptr;
 	if (evolvedModes && vv.size() != mm.size())
 	{
 		LogError("[momXeon] MOM_KM field and velocity tables have different sizes (%zu != %zu)",
 		         mm.size(), vv.size());
 		exit(1);
 	}
+	if (evolvedModes)
+	{
+		/* MOM_KM fills only modP <= 3*(Lx/2-1)^2 below. */
+		const double maximumShell = std::sqrt(3.0)*double(Lx/2 - 1);
+		const size_t requiredModes =
+			static_cast<size_t>(maximumShell*mopa.kmModeScale) + 2;
+		if (mm.size() < requiredModes)
+		{
+			LogError("[momXeon] MOM_KM evolved tables are too short (%zu < %zu)",
+			         mm.size(), requiredModes);
+			exit(1);
+		}
+	}
+	if (mopa.kmAnalyticIc &&
+	    (mopa.kmPsiTable == nullptr || mopa.kmPsiPrimeXTable == nullptr))
+	{
+		LogError("[momXeon] MOM_KM transfer table is missing");
+		exit(1);
+	}
+	const KM::TableView kmTable {mopa.kmPsiTable, mopa.kmPsiPrimeXTable};
+	complex<Float> * __restrict__ fG = static_cast<complex<Float> *>(mopa.gp);
+	complex<Float> * __restrict__ fGP = static_cast<complex<Float> *>(mopa.gpp);
 	std::vector<double> 	ii;
 	tk::spline mf;
 
 
 	/* used only for MOM_STRING*/
-	std::vector<double> 	xx,yy,zz,x0;
+	const std::vector<double> &xx = mopa.xx;
+	const std::vector<double> &yy = mopa.yy;
+	const std::vector<double> &zz = mopa.zz;
+	const std::vector<double> &x0 = mopa.x0;
 	bool circular_loop   = true;
 	Float circ_loop_pref, circ_loop_rad, k0N ;
 	k0N            = 2*M_PI/Lx;
 	if (Moco == MOM_STRING){
-		xx = mopa.xx;
-		yy = mopa.yy;
-		zz = mopa.zz;
-		x0 = mopa.x0;
-
 		if (xx.size()>0){
 			/* generic case */
 			circular_loop = false;
@@ -95,10 +117,15 @@ void	momXeon (complex<Float> * __restrict__ fM, complex<Float> * __restrict__ fV
 	Float ct = (Float) mopa.ct;
 	trackAlloc((void **) &sd, sizeof(int)*maxThreads);
 
-	std::random_device seed;		// Totally random seed coming from memory garbage
+	std::random_device seed;		// Used unless --randomseed fixes the realization.
 
 	for (int i=0; i<maxThreads; i++){
-		sd[i] = seed()*(1 + commRank());
+		if (randomSeed >= 0)
+			sd[i] = static_cast<int>((static_cast<unsigned long long>(randomSeed)
+			+ 0x9e3779b9ULL*(static_cast<unsigned long long>(commRank())*maxThreads+i+1))
+			& 0x7fffffffULL);
+		else
+			sd[i] = seed()*(1 + commRank());
 		// printf("seed %d %d\n",i,sd[i]);
 	}
 
@@ -174,19 +201,37 @@ void	momXeon (complex<Float> * __restrict__ fM, complex<Float> * __restrict__ fV
 											fM[idx]  = marsa*((Float) (c0+(c1-c0)*(sc-b)));
 										}
 									break;
-										case(MOM_KM):
+									case(MOM_KM):
+										{
+											const double k = std::sqrt(static_cast<double>(modP)*kCrat);
+											const double x = k*ct/KM::sqrtThree;
+											double phi0 = 0.0;
+											if (modP > 0 && (mopa.kmAnalyticIc || gravityModes))
+												phi0 = mopa.kmPhiNorm*std::pow(k, mopa.kmPhiKExponent);
+
+											if (modP == 0)
 											{
-												double sc   = (Float) sqrt(modP);
-												int b    = (int) sc;
+												fM[idx] = complex<Float>(0,0);
+												fV[idx] = complex<Float>(0,0);
+											}
+											else if (mopa.kmAnalyticIc)
+											{
+												const KM::Transfer psi = KM::psi(x, kmTable);
+												fM[idx] = marsa*static_cast<Float>(
+													mopa.kmVelocity*phi0*psi.value);
+												fV[idx] = marsa*static_cast<Float>(
+													mopa.kmVelocity*phi0*(k/KM::sqrtThree)*psi.derivative);
+											}
+											else
+											{
+												double sc = static_cast<Float>(sqrt(modP))*mopa.kmModeScale;
+												int b = static_cast<int>(sc);
 												Float c0 = mm[b];
 												Float c1 = mm[b+1];
 												Float cm = (Float) (c0+(c1-c0)*(sc-b));
-
 												if (evolvedModes)
 												{
-													// The radial modes have already been evolved to ct.
-													// Interpolate both phase-space coordinates and give
-													// them the same random Fourier phase.
+													// Evolved radial modes still use legacy interpolation.
 													Float v0 = vv[b];
 													Float v1 = vv[b+1];
 													Float cv = (Float) (v0+(v1-v0)*(sc-b));
@@ -195,14 +240,28 @@ void	momXeon (complex<Float> * __restrict__ fM, complex<Float> * __restrict__ fV
 												}
 												else
 												{
-													// Initial-spectrum path: mm is an unevolved
-													// amplitude table, so construct its free phase.
 													Float w = (Float) sqrt(modP*kcrit+m2);
 													Float phase = w * ct;
 													fM[idx] = marsa*cm*cos(phase);
 													fV[idx] = marsa*cm*w*(-sin(phase));
 												}
 											}
+											if (gravityModes)
+											{
+												fG[idx] = marsa*static_cast<Float>(phi0*KM::phi(x));
+												fGP[idx] = marsa*static_cast<Float>(
+													phi0*(k/KM::sqrtThree)*KM::phiPrime(x));
+											}
+											if (!mopa.kmConformal)
+											{
+												/* Convert the generated conformal pair mode by mode:
+												 * Theta_k=Psi_k/R and
+												 * Theta'_k=(Psi'_k-H Psi_k)/R. */
+												fV[idx] = (fV[idx] - static_cast<Float>(mopa.kmConformalHubble)*fM[idx])
+												        / static_cast<Float>(mopa.kmScaleFactor);
+												fM[idx] /= static_cast<Float>(mopa.kmScaleFactor);
+											}
+										}
 									break;
 									case(MOM_MSIN):
 										{
@@ -267,6 +326,11 @@ void	momXeon (complex<Float> * __restrict__ fM, complex<Float> * __restrict__ fV
 								 */
 								if (Moco == MOM_KM || Moco == MOM_MVSINCOS)
 									fV[idx] = complex<Float>(0,0);
+								if (gravityModes)
+								{
+									fG[idx] = complex<Float>(0,0);
+									fGP[idx] = complex<Float>(0,0);
+								}
 							}
 						break;
 
@@ -388,7 +452,7 @@ void	momXeon (complex<Float> * __restrict__ fM, complex<Float> * __restrict__ fV
 		if (commRank() == 0 && mopa.setmom0){
 	        	fM[0] = complex<Float>(mm[0],0);
 			LogMsg (VERB_NORMAL, "mode0 set to %f %f in rank %d", real(fM[0]), imag(fM[0]), commRank());
-                }
+				}
 		break;
 
 		case(MOM_KM):
@@ -398,6 +462,11 @@ void	momXeon (complex<Float> * __restrict__ fM, complex<Float> * __restrict__ fV
 			LogMsg (VERB_NORMAL, "mode0 of c_theta set to (%f, %f) in rank %d", real(fM[0]), imag(fM[0]), commRank());
 			LogMsg (VERB_NORMAL, "mode0 of c_vheta set to (%f, %f) in rank %d", mopa.k0, 0.0, commRank());
                 }
+		if (commRank() == 0 && gravityModes)
+		{
+			fG[0] = complex<Float>(0,0);
+			fGP[0] = complex<Float>(0,0);
+		}
 		break;
 
 		case(MOM_STRING):
@@ -445,7 +514,7 @@ void	momXeon (complex<Float> * __restrict__ fM, complex<Float> * __restrict__ fV
 
 
 
-void	momConf (Scalar *field, MomParms mopa)
+void	momConf (Scalar *field, const MomParms &mopa)
 {
 	LogMsg (VERB_HIGH, "[MoCo] Called momConf Moco = %d",mopa.mocoty);
 	LogFlush();

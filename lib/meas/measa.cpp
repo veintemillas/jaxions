@@ -1,6 +1,7 @@
 #include <cmath>
 #include <chrono>
 #include <complex>
+#include <limits>
 
 #include "energy/energy.h"
 #include "utils/utils.h"
@@ -25,6 +26,106 @@ using namespace profiler;
 
 double xivilgor(double logi);
 
+namespace
+{
+struct GravityStats
+{
+	double mean;
+	double rms;
+	double minimum;
+	double maximum;
+	double nonFinite;
+};
+
+template<typename Float>
+GravityStats gravityStats(const void *fieldData, size_t localSize)
+{
+	const Float *field = static_cast<const Float *>(fieldData);
+	double localSums[2] = {0.0, 0.0};
+	double localMin = std::numeric_limits<double>::infinity();
+	double localMax = -std::numeric_limits<double>::infinity();
+	unsigned long long localFinite = 0;
+	unsigned long long localNonFinite = 0;
+
+	#pragma omp parallel
+	{
+		double threadSum = 0.0;
+		double threadSum2 = 0.0;
+		double threadMin = std::numeric_limits<double>::infinity();
+		double threadMax = -std::numeric_limits<double>::infinity();
+		unsigned long long threadFinite = 0;
+		unsigned long long threadNonFinite = 0;
+
+		#pragma omp for nowait
+		for (size_t idx = 0; idx < localSize; ++idx)
+		{
+			const double value = static_cast<double>(field[idx]);
+			if (std::isfinite(value))
+			{
+				threadSum += value;
+				threadSum2 += value*value;
+				threadMin = std::min(threadMin, value);
+				threadMax = std::max(threadMax, value);
+				++threadFinite;
+			}
+			else
+			{
+				++threadNonFinite;
+			}
+		}
+
+		#pragma omp critical
+		{
+			localSums[0] += threadSum;
+			localSums[1] += threadSum2;
+			localMin = std::min(localMin, threadMin);
+			localMax = std::max(localMax, threadMax);
+			localFinite += threadFinite;
+			localNonFinite += threadNonFinite;
+		}
+	}
+
+	double globalSums[2] = {0.0, 0.0};
+	double globalMin = 0.0;
+	double globalMax = 0.0;
+	unsigned long long globalFinite = 0;
+	unsigned long long globalNonFinite = 0;
+	MPI_Allreduce(localSums, globalSums, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+	MPI_Allreduce(&localMin, &globalMin, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+	MPI_Allreduce(&localMax, &globalMax, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+	MPI_Allreduce(&localFinite, &globalFinite, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+	MPI_Allreduce(&localNonFinite, &globalNonFinite, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+
+	GravityStats stats{};
+	if (globalFinite > 0)
+	{
+		stats.mean = globalSums[0]/static_cast<double>(globalFinite);
+		stats.rms = std::sqrt(globalSums[1]/static_cast<double>(globalFinite));
+		stats.minimum = globalMin;
+		stats.maximum = globalMax;
+	}
+	else
+	{
+		stats.mean = std::numeric_limits<double>::quiet_NaN();
+		stats.rms = stats.mean;
+		stats.minimum = stats.mean;
+		stats.maximum = stats.mean;
+	}
+	stats.nonFinite = static_cast<double>(globalNonFinite);
+	return stats;
+}
+
+void writeGravityStats(const char *prefix, GravityStats &stats)
+{
+	const std::string base(prefix);
+	writeAttribute(&stats.mean, (base + " mean").c_str());
+	writeAttribute(&stats.rms, (base + " rms").c_str());
+	writeAttribute(&stats.minimum, (base + " min").c_str());
+	writeAttribute(&stats.maximum, (base + " max").c_str());
+	writeAttribute(&stats.nonFinite, (base + " nonfinite").c_str());
+}
+}
+
 
 template<typename Float>
 MeasData	Measureme  (Scalar *axiona, MeasInfo info)
@@ -42,6 +143,8 @@ MeasData	Measureme  (Scalar *axiona, MeasInfo info)
 	if (cDev == DEV_GPU){
 		LogMsg (VERB_HIGH, "[Meas ] Transferring configuration to CPU");
 		axiona->transferCpu(FIELD_MV);
+		if ((info.measdata & MEAS_GRAV) && axiona->GravityEnabled())
+			axiona->transferGravityCpu();
 		axiona->setFolded(false);
 		if (info.measCPU){
 			axiona->setDev(DEV_CPU);
@@ -189,6 +292,25 @@ MeasData	Measureme  (Scalar *axiona, MeasInfo info)
 	writeAttribute(&info.propstep, "Prop step #", H5T_NATIVE_INT);
 	writeAttribute(&info.deltaCt, "dt", H5T_NATIVE_DOUBLE);
 
+	if (measa & MEAS_GRAV)
+	{
+		if (!axiona->GravityEnabled())
+		{
+			LogError("[Meas %d] MEAS_GRAV requested without gravity storage", indexa);
+		}
+		else
+		{
+			GravityStats phi = gravityStats<Float>(axiona->gravStart(), axiona->Size());
+			GravityStats phiPrime = gravityStats<Float>(axiona->gravPStart(), axiona->Size());
+			writeGravityStats("Phi", phi);
+			writeGravityStats("Phi prime", phiPrime);
+			LogMsg(VERB_NORMAL,
+			       "[Meas %d] gravity: Phi mean/rms %.6e %.6e, Phi' mean/rms %.6e %.6e, nonfinite %.0f %.0f",
+			       indexa, phi.mean, phi.rms, phiPrime.mean, phiPrime.rms,
+			       phi.nonFinite, phiPrime.nonFinite);
+		}
+	}
+
 	if	( axiona->MMomSpace() || axiona->VMomSpace() )
 	{
 		{
@@ -223,15 +345,42 @@ MeasData	Measureme  (Scalar *axiona, MeasInfo info)
 
 	if (axiona->BckGnd()->ICData().linmodevol)
 	{
+		/* Linear theta and paxion modes both remain device-resident between
+		 * measurements in GPU runs. */
+		axiona->transferModesCpu();
 		LogMsg(VERB_HIGH, "[Meas %d] Linear Mode maps",indexa);
 		// printf("dlog %.2f\n",axiona->BckGnd()->DlogCHIlogT(*axiona->zV()));
-		writeArray(static_cast<double*>(axiona->m_aCpu()), axiona->NModes(), "/modes", "ctheta");
-		writeArray(static_cast<double*>(axiona->v_aCpu()), axiona->NModes(), "/modes", "cvheta");
+		if (axiona->PaxionMode())
+		{
+			writeArray(static_cast<double*>(axiona->m_aCpu()), axiona->NModes(),
+			           "/modes", "upsilon_re");
+			writeArray(static_cast<double*>(axiona->v_aCpu()), axiona->NModes(),
+			           "/modes", "upsilon_im");
+		}
+		else
+		{
+			writeArray(static_cast<double*>(axiona->m_aCpu()), axiona->NModes(),
+			           "/modes", "ctheta");
+			writeArray(static_cast<double*>(axiona->v_aCpu()), axiona->NModes(),
+			           "/modes", "cvheta");
+		}
+		/* Keep the primordial metric amplitude used by the analytical
+		 * radiation transfer.  It is needed to reconstruct Phi, delta_r and
+		 * gauge-invariant density perturbations from a linear-mode file. */
+		writeArray(static_cast<double*>(axiona->g_aCpu()), axiona->NModes(),
+		           "/modes", "phi0");
+		double dlogChiDlogT = axiona->BckGnd()->DlogCHIlogT(*axiona->zV());
+		writeArray(&dlogChiDlogT, 1, "/modes", "dlogchi_dlogT");
+		double conformalHubble = axiona->BckGnd()->Rp(*axiona->zV());
+		writeArray(&conformalHubble, 1, "/modes", "conformal_hubble");
 		writeArray(axiona->epsilonV(), 1, "/modes", "epsilon");
 		writeArray(axiona->epsilonPV(), 1, "/modes", "epsilonprime");
 		if (indexa == 0){
 			LogMsg(VERB_HIGH, "[Meas %d] Linear mode k's",indexa);
-			writeArray(static_cast<double*>(axiona->k_Cpu()), axiona->NModes(), "/modes", "k");
+			writeArray(static_cast<double*>(axiona->k_Cpu()), axiona->NModes(),
+			           "/modes", "k");
+			const double modeScale = std::max(
+				1.0, axiona->BckGnd()->ICData().kmModeScale);
 
 			/*
 			 * Linear-mode fields do not have a spatial FFT grid on which
@@ -249,11 +398,13 @@ MeasData	Measureme  (Scalar *axiona, MeasInfo info)
 			const double binMultiplier = double(binCount)/double(naturalBins);
 			std::vector<double> modeCount(binCount, 0.0);
 			std::vector<double> averageK(binCount, 0.0);
+			std::vector<double> radialModeCount(axiona->NModes(), 0.0);
 
 			#pragma omp parallel
 			{
 				std::vector<double> localCount(binCount, 0.0);
 				std::vector<double> localAverageK(binCount, 0.0);
+				std::vector<double> localRadialModeCount(axiona->NModes(), 0.0);
 
 				#pragma omp for collapse(3) nowait
 				for (size_t ix = 0; ix < gridSize; ix++)
@@ -272,6 +423,10 @@ MeasData	Measureme  (Scalar *axiona, MeasInfo info)
 						localCount[bin] += 1.0;
 						localAverageK[bin] += k2;
 					}
+					const size_t radialBin = static_cast<size_t>(std::llround(
+						modeScale*std::sqrt(k2)));
+					if (radialBin < localRadialModeCount.size())
+						localRadialModeCount[radialBin] += 1.0;
 				}
 
 				#pragma omp critical
@@ -281,11 +436,15 @@ MeasData	Measureme  (Scalar *axiona, MeasInfo info)
 						modeCount[bin] += localCount[bin];
 						averageK[bin] += localAverageK[bin];
 					}
+					for (size_t bin = 0; bin < radialModeCount.size(); bin++)
+						radialModeCount[bin] += localRadialModeCount[bin];
 				}
 			}
 
 			writeArray(modeCount.data(), binCount, "/nSpectrum", "nmodes");
 			writeArray(averageK.data(), binCount, "/nSpectrum", "averagek");
+			writeArray(radialModeCount.data(), radialModeCount.size(),
+			           "/modes", "multiplicity");
 		}
 
 	}
@@ -1096,13 +1255,15 @@ writePMapHdf5s (axiona, LAB);
 	}
 	else if (axiona->Field() & FIELD_AXION) {
 		const bool compactTheta = axiona->Field() == FIELD_AXION_MOD;
+		const bool conformal = axiona->Conformal();
+		const double thetaOffset = double(axiona->ThetaShift())*M_PI;
 		if (measa & MEAS_BINTHETA)
 		{
 			// LogOut("binthetha ");
 			LogMsg(VERB_NORMAL, "[Meas %d] bin theta ",indexa);
 				Binner<3000,Float> thBin(static_cast<Float *>(axiona->mStart()) , axiona->Size(),
-								 [z=R_now, compactTheta] (Float x) {
-									 const double theta = x/z;
+								 [z=R_now, compactTheta, conformal, thetaOffset] (Float x) {
+									 const double theta = conformal ? x/z : x+thetaOffset;
 									 return compactTheta ? std::remainder(theta, 2.0*M_PI) : theta;
 								 });
 				thBin.run();
@@ -1118,8 +1279,9 @@ writePMapHdf5s (axiona, LAB);
 					// LogOut("bintt2 ");
 					LogMsg(VERB_NORMAL, "[Meas %d] bin log10 theta^2 ",indexa);
 					Binner<3000,Float> logth2Bin2(static_cast<Float *>(axiona->mStart()) , axiona->Size(),
-									 [z=R_now, compactTheta] (Float x) -> float {
-										 const double theta = compactTheta ? std::remainder(x/z, 2.0*M_PI) : x/z;
+								 [z=R_now, compactTheta, conformal, thetaOffset] (Float x) -> float {
+									 const double rawTheta = conformal ? x/z : x+thetaOffset;
+									 const double theta = compactTheta ? std::remainder(rawTheta, 2.0*M_PI) : rawTheta;
 										 return log10(1.0e-10 + theta*theta);
 									 });
 					logth2Bin2.run();
@@ -1145,6 +1307,21 @@ writePMapHdf5s (axiona, LAB);
 	}
 	if (axiona->Field() == FIELD_PAXION)
 	{
+		/* Paxion stores Re(Upsilon) and Im(Upsilon) in the two real field
+		 * arrays.  A one-dimensional histogram cannot be obtained by adding
+		 * two independently binned histograms, but its maximum is direct. */
+		const Float *re = static_cast<const Float *>(axiona->mStart());
+		const Float *im = static_cast<const Float *>(axiona->vStart());
+		double localMaxP2 = 0.0;
+		#pragma omp parallel for reduction(max:localMaxP2) schedule(static)
+		for (size_t idx=0; idx<axiona->Size(); ++idx)
+		{
+			const double p2 = double(re[idx])*double(re[idx])
+			                +double(im[idx])*double(im[idx]);
+			localMaxP2 = std::max(localMaxP2,p2);
+		}
+		MPI_Allreduce(&localMaxP2,&MeasDataOut.maxTheta,1,MPI_DOUBLE,MPI_MAX,
+		              MPI_COMM_WORLD);
 		// if (measa & MEAS_BINTHETA)
 		// {
 		// 	// LogOut("binT ");
@@ -1212,7 +1389,9 @@ writePMapHdf5s (axiona, LAB);
 	} else if ( axiona->Field() == FIELD_NAXION || axiona->Field() == FIELD_PAXION) {
 		// E/m-1
 		double k2m2 = 12*pow(((double) axiona->Length())/axiona->BckGnd()->PhysSize(),2)/(axiona->AxionMassSq()*R_now*R_now);
-		LogOut("Emax/m-1=%.2e Max P2 %.2e", k2m2/(sqrt(k2m2 + 1.0)+ 1.0), std::sqrt(MeasDataOut.maxTheta) );
+		LogOut("Emax/m-1=%.2e", k2m2/(sqrt(k2m2 + 1.0)+ 1.0));
+		if (MeasDataOut.maxTheta >= 0.0)
+			LogOut(" Max P2 %.2e", std::sqrt(MeasDataOut.maxTheta));
 		LogOut(" ... ");
 	}
 

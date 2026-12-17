@@ -15,6 +15,12 @@ if(USE_NYX_OUTPUT)
 	LIST(APPEND LIBS ${AMReX_LIBRARY})
 endif()
 
+if(BUILD_TESTING)
+  add_executable(kmNormalization kmNormalization.cpp)
+  target_link_libraries(kmNormalization PRIVATE ${FFTW_LIBRARY})
+  add_test(NAME km-normalization COMMAND kmNormalization)
+endif()
+
 
 if(USE_GPU)
   LIST(APPEND LIBS ${CUDA_cufft_LIBRARY} ${CUDA_cudart_LIBRARY})

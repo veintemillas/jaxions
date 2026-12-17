@@ -65,10 +65,13 @@ void	energyThetaKernelXeon(const void * __restrict__ m_, const void * __restrict
 		const double iz  = 1.0/zR;
 		const double d1  = frw*zR/zz;
 		const double iz2 = iz*iz;
-		const double iz4 = iz2*iz2;
 		const double zQ  = aMass2;
-		const double o2  = ood2*iz2*iz2;
-		const double tV  = 2.*M_PI*zR;
+		const bool conformal = fieldo->Conformal();
+		const double fieldToTheta = conformal ? iz : 1.0;
+		const double energyScale = conformal ? iz2*iz2 : iz2;
+		const double o2  = ood2*energyScale;
+		const double tV  = 2.*M_PI*(conformal ? zR : 1.0);
+		const double thetaOffset = conformal ? 0.0 : double(fieldo->ThetaShift())*M_PI;
 #if	defined(__AVX512F__)
 		const size_t XC = (Lx<<3);
 		const size_t YC = (Lx>>3);
@@ -91,7 +94,8 @@ void	energyThetaKernelXeon(const void * __restrict__ m_, const void * __restrict
 //		const _MData_ one   = opCode(set1_pd, 1.0);
 		const _MData_ two   = opCode(set1_pd, 2.0);
 		const _MData_ tpVec = opCode(set1_pd, tV);
-		const _MData_ izVec = opCode(set1_pd, iz);
+		const _MData_ izVec = opCode(set1_pd, fieldToTheta);
+		const _MData_ shiftVec = opCode(set1_pd, thetaOffset);
 
 		#pragma omp parallel default(shared) reduction(+:gxC,gyC,gzC,ktC,ptC,gxCM,gyCM,gzCM,ktCM,ptCM,nummask)
 		{
@@ -274,10 +278,13 @@ void	energyThetaKernelXeon(const void * __restrict__ m_, const void * __restrict
 				mMx = opCode(add_pd, mPy, mMy);
 				mMy = opCode(add_pd, mPz, mMz);
 
-				mPz = opCode(sub_pd, vel, opCode(mul_pd, opCode(set1_pd,d1), opCode(mul_pd, mel, izVec)));
+				mPz = conformal
+					? opCode(sub_pd, vel, opCode(mul_pd, opCode(set1_pd,d1), opCode(mul_pd, mel, izVec)))
+					: vel;
 				mPx = opCode(mul_pd, mPz, mPz);
 
-				tmp = opCode(sin_pd, opCode(mul_pd, hlf, opCode(mul_pd, mel, izVec)));
+				tmp = opCode(sin_pd, opCode(mul_pd, hlf,
+				        opCode(add_pd, opCode(mul_pd, mel, izVec), shiftVec)));
 				mPy = opCode(mul_pd, opCode(mul_pd, tmp, tmp), two);
 
 				opCode(store_pd, tmpGx, grd);
@@ -298,9 +305,9 @@ void	energyThetaKernelXeon(const void * __restrict__ m_, const void * __restrict
 					if	(emask & EN_MAP) {
 						unsigned long long iNx   = (X[0]/step + (X[1]+ih*YC)*Lx + X[2]*Sf);
 						if (emask == EN_MAPMASK)
-							m2[iNx] = tmpM[ih]*((tmpGx[ih] + tmpGy[ih] + tmpGz[ih])*o2 + tmpK[ih]*iz4*0.5 + tmpV[ih]*zQ); //masked map
+							m2[iNx] = tmpM[ih]*((tmpGx[ih] + tmpGy[ih] + tmpGz[ih])*o2 + tmpK[ih]*energyScale*0.5 + tmpV[ih]*zQ); //masked map
 						else
-							m2[iNx] = (tmpGx[ih] + tmpGy[ih] + tmpGz[ih])*o2 + tmpK[ih]*iz4*0.5 + tmpV[ih]*zQ;
+							m2[iNx] = (tmpGx[ih] + tmpGy[ih] + tmpGz[ih])*o2 + tmpK[ih]*energyScale*0.5 + tmpV[ih]*zQ;
 					}
 				}
 				// masked energy
@@ -323,8 +330,8 @@ void	energyThetaKernelXeon(const void * __restrict__ m_, const void * __restrict
 			}
 		}
 
-		gxC *= o2; gyC *= o2; gzC *= o2; ktC *= iz4*0.5; ptC *= zQ;
-		gxCM *= o2; gyCM *= o2; gzCM *= o2; ktCM *= iz4*0.5; ptCM *= zQ;
+		gxC *= o2; gyC *= o2; gzC *= o2; ktC *= energyScale*0.5; ptC *= zQ;
+		gxCM *= o2; gyCM *= o2; gzCM *= o2; ktCM *= energyScale*0.5; ptCM *= zQ;
 
 #undef	_MData_
 #undef	step
@@ -353,10 +360,13 @@ void	energyThetaKernelXeon(const void * __restrict__ m_, const void * __restrict
 		const float iz  = 1.f/zR;
 		const float d1  = frw*zR/zz;
 		const float iz2 = iz*iz;
-		const float iz4 = iz2*iz2;
 		const float zQ = aMass2;
-		const float o2 = ood2*iz2*iz2;
-		const float tV = 2.f*M_PI*zR;
+		const bool conformal = fieldo->Conformal();
+		const float fieldToTheta = conformal ? iz : 1.f;
+		const float energyScale = conformal ? iz2*iz2 : iz2;
+		const float o2 = ood2*energyScale;
+		const float tV = 2.f*M_PI*(conformal ? zR : 1.f);
+		const float thetaOffset = conformal ? 0.f : float(fieldo->ThetaShift())*float(M_PI);
 #if	defined(__AVX512F__)
 		const size_t XC = (Lx<<4);
 		const size_t YC = (Lx>>4);
@@ -377,7 +387,8 @@ void	energyThetaKernelXeon(const void * __restrict__ m_, const void * __restrict
 		const _MData_ hlf   = opCode(set1_ps, .5f);
 //		const _MData_ one   = opCode(set1_ps, 1.f);
 		const _MData_ two   = opCode(set1_ps, 2.f);
-		const _MData_ izVec = opCode(set1_ps, iz);
+		const _MData_ izVec = opCode(set1_ps, fieldToTheta);
+		const _MData_ shiftVec = opCode(set1_ps, thetaOffset);
 		const _MData_ tpVec = opCode(set1_ps, tV);
 
 		#pragma omp parallel default(shared) reduction(+:gxC,gyC,gzC,ktC,ptC,gxCM,gyCM,gzCM,ktCM,ptCM,nummask)
@@ -561,11 +572,14 @@ void	energyThetaKernelXeon(const void * __restrict__ m_, const void * __restrict
 
 				// KINETIC
 				// Added full contribution, cancels outside the horizon
-				tmp = opCode(sub_ps, vel , opCode(mul_ps, opCode(set1_ps, d1), opCode(mul_ps, mel, izVec)));
+				tmp = conformal
+					? opCode(sub_ps, vel , opCode(mul_ps, opCode(set1_ps, d1), opCode(mul_ps, mel, izVec)))
+					: vel;
 				mPx = opCode(mul_ps, tmp, tmp);
 
 				// POTENTIAL
-				tmp = opCode(sin_ps, opCode(mul_ps, hlf, opCode(mul_ps, mel, izVec)));
+				tmp = opCode(sin_ps, opCode(mul_ps, hlf,
+				        opCode(add_ps, opCode(mul_ps, mel, izVec), shiftVec)));
 				mPy = opCode(mul_ps, opCode(mul_ps, tmp, tmp), two);
 
 				opCode(store_ps, tmpGx, grd);
@@ -586,9 +600,9 @@ void	energyThetaKernelXeon(const void * __restrict__ m_, const void * __restrict
 					if	(emask & EN_MAP) {
 						unsigned long long iNx   = (X[0]/step + (X[1]+ih*YC)*Lx + X[2]*Sf);
 						if (emask == EN_MAPMASK)
-							m2[iNx] = tmpM[ih]*((tmpGx[ih] + tmpGy[ih] + tmpGz[ih])*o2 + tmpK[ih]*iz4*0.5 + tmpV[ih]*zQ); //masked map
+							m2[iNx] = tmpM[ih]*((tmpGx[ih] + tmpGy[ih] + tmpGz[ih])*o2 + tmpK[ih]*energyScale*0.5 + tmpV[ih]*zQ); //masked map
 						else
-							m2[iNx] = (tmpGx[ih] + tmpGy[ih] + tmpGz[ih])*o2 + tmpK[ih]*iz4*0.5 + tmpV[ih]*zQ;
+							m2[iNx] = (tmpGx[ih] + tmpGy[ih] + tmpGz[ih])*o2 + tmpK[ih]*energyScale*0.5 + tmpV[ih]*zQ;
 					}
 				}
 				// masked energy
@@ -611,8 +625,8 @@ void	energyThetaKernelXeon(const void * __restrict__ m_, const void * __restrict
 			}
 		}
 
-		gxC *= o2; gyC *= o2; gzC *= o2; ktC *= 0.5*iz4; ptC *= zQ;
-		gxCM *= o2; gyCM *= o2; gzCM *= o2; ktCM *= 0.5*iz4; ptCM *= zQ;
+		gxC *= o2; gyC *= o2; gzC *= o2; ktC *= 0.5*energyScale; ptC *= zQ;
+		gxCM *= o2; gyCM *= o2; gzCM *= o2; ktCM *= 0.5*energyScale; ptCM *= zQ;
 #undef	_MData_
 #undef	step
 	}

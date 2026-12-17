@@ -3,6 +3,14 @@
 #include <cstring>
 #include <random>
 #include <complex>
+#include <cmath>
+#include <algorithm>
+#include <utility>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <limits>
+#include <stdexcept>
 
 #include "enum-field.h"
 #include "scalar/scalarField.h"
@@ -11,6 +19,8 @@
 #include "scalar/normCore.h"
 #include "scalar/theta2Cmplx.h"
 #include "gen/momConf.h"
+#include "gen/confKM.h"
+#include "gen/kmfunctions.h"
 #include "gen/randXeon.h"
 #include "gen/anystringXeon.h"
 #include "gen/smoothXeon.h"
@@ -77,19 +87,6 @@ class	ConfGenerator
 	void   susum(FieldIndex from, FieldIndex to);
 	void   mulmul(FieldIndex from, FieldIndex to);
 	void   axby(FieldIndex from, FieldIndex to, double a, double b);
-
-	double interp1(double x,
-		const std::vector<double> &xx,
-		const std::vector<double> &yy);
-
-	void loadSpectrum(const char *fname,
-													 std::vector<double> &kk0,
-													 std::vector<double> &mm0,
-													 std::vector<double> &vv0,
-													 std::vector<double> &mm,
-													 std::vector<double> &vv,
-													 double dk,
-													 int nModes);
 
 };
 
@@ -1169,6 +1166,101 @@ void	ConfGenerator::confspax(Cosmos *myCosmos, Scalar *axionField)
 } // endconf spectrum axions
 
 
+namespace
+{
+bool readKmHomogeneousIC(const char *fileName, double (&values)[4])
+{
+	std::ifstream input(fileName);
+	std::string thetaText, thetaPrimeText, epsilonText, epsilonPrimeText;
+	if (!(input >> thetaText >> thetaPrimeText >> epsilonText >> epsilonPrimeText))
+		return false;
+
+	try
+	{
+		auto parseNumber = [](const std::string &text) {
+			size_t used = 0;
+			const long double number = std::stold(text, &used);
+			if (used != text.size())
+				throw std::invalid_argument("trailing characters");
+			return number;
+		};
+
+		long double theta;
+		if (thetaText.rfind("pi-", 0) == 0 || thetaText.rfind("PI-", 0) == 0)
+			theta = std::acos(static_cast<long double>(-1.0))
+			      - parseNumber(thetaText.substr(3));
+		else
+			theta = parseNumber(thetaText);
+
+		values[0] = static_cast<double>(theta);
+		values[1] = static_cast<double>(parseNumber(thetaPrimeText));
+		values[2] = static_cast<double>(parseNumber(epsilonText));
+		values[3] = static_cast<double>(parseNumber(epsilonPrimeText));
+	}
+	catch (const std::exception &)
+	{
+		return false;
+	}
+
+	return std::all_of(std::begin(values), std::end(values),
+	                   [](double value) { return std::isfinite(value); });
+}
+
+bool readKmLegacyZeroMode(const char *fileName, double &psi, double &psiPrime)
+{
+	std::ifstream input(fileName);
+	std::string line;
+	while (std::getline(input, line))
+	{
+		const size_t first = line.find_first_not_of(" \t\r\n");
+		if (first == std::string::npos || line[first] == '#')
+			continue;
+
+		std::istringstream row(line);
+		double k = 0.0;
+		if (!(row >> k >> psi >> psiPrime))
+			return false;
+		return std::isfinite(k) && std::abs(k) <= 1.0e-14
+		    && std::isfinite(psi) && std::isfinite(psiPrime);
+	}
+	return false;
+}
+}
+
+/* Kinetic-misalignment initial conditions.
+ *
+ * KM takes only the initial conformal time and the homogeneous axion state
+ * (Theta, Theta', epsilon, epsilon') from ic.dat.  The epsilon pair is used
+ * near the hilltop to avoid cancellation in Theta=pi-epsilon.  All
+ * inhomogeneous adiabatic perturbations then follow from the primordial
+ * spectrum and the transfer functions in gen/kmfunctions.h.  For backward
+ * compatibility, linear-only runs may instead obtain the homogeneous state
+ * from the k=0 row of initialspectrum.dat when no valid ic.dat is present.
+ *
+ * There are three operating paths:
+ *
+ *  1. Linear-mode initialization (linmodevol): replicate the radial k list on
+ *     every MPI rank and initialize Psi_k, Psi'_k and Phi_k(0).  Phi_k and
+ *     Phi'_k at later times are obtained analytically from Phi_k(0).  No
+ *     three-dimensional field or FFT is produced in this path.
+ *
+ *  2. Analytic 3D initialization: momConf visits every lattice momentum and
+ *     evaluates Psi_k and Psi'_k at that exact k.  With USE_GRAV it also fills
+ *     Phi_k and Phi'_k using the same random Fourier realization.  The four
+ *     Fourier grids are inverse transformed sequentially through m2.  Before
+ *     the inverse transform, Psi/Psi' are converted to Theta/Theta' when the
+ *     Scalar requests angular rather than conformal storage.
+ *
+ *  3. 3D initialization from evolved linear modes (kmFromLinearModes):
+ *     momConf interpolates the evolved radial Psi_k and Psi'_k amplitudes.
+ *     This interpolation is unavoidable and may be inaccurate for poorly
+ *     sampled subhorizon oscillations.  Gravity is not interpolated: Phi_k and
+ *     Phi'_k are still evaluated analytically at each exact lattice momentum.
+ *     The selected 3D representation is applied after interpolation.
+ *
+ * The homogeneous k=0 axion mode is handled separately in every path, while
+ * the primordial gravitational k=0 perturbation is set to zero.
+ */
 void	ConfGenerator::confKM(Cosmos *myCosmos, Scalar *axionField)
 {
 	Profiler &prof = getProfiler(PROF_GENCONF);
@@ -1177,68 +1269,247 @@ void	ConfGenerator::confKM(Cosmos *myCosmos, Scalar *axionField)
 	IcData ic = myCosmos->ICData();
 	LogFlush();
 
-	bool km_use_mv_a_data = ic.km_use_mv_a_data;
+	const bool fromLinearModes = ic.kmFromLinearModes;
+	const bool prepareLinearModes = ic.linmodevol && !fromLinearModes;
+	const bool paxionFromLinearModes = fromLinearModes && axionField->PaxionMode();
+	if (paxionFromLinearModes)
+		axionField->transferModesCpu();
 
-	AxionFFT::initPlan (axionField, FFT_PSPEC_AX,  FFT_FWDBCK, "pSpecAx");
-
-	size_t VD;
 	if (myCosmos->ICData().fType == FIELD_AXION)
 	{
 		LogMsg(VERB_NORMAL,"[GEN] set field to axion! ");
 		axionField->setField(FIELD_AXION);
-		VD = (axionField->DataSize())*(axionField->Size());
 	} else if (myCosmos->ICData().fType == FIELD_SAXION)
 	{
 		LogMsg(VERB_NORMAL,"[GEN] KM with saxion ... danger of spillover! ");
 	}
 
-	LogMsg(VERB_NORMAL,"[GEN] Read data file! ");
-	LogFlush();
+	const double eta = *axionField->zV();
+	const double R = *axionField->RV();
+	const double conformalHubble = axionField->BckGnd()->Rp(eta);
+	const double L = axionField->BckGnd()->PhysSize();
+	const double k0 = 2.0*M_PI/L;
+	const double modeScale = std::max(1.0, ic.kmModeScale);
+	const double radialKStep = k0/modeScale;
 
-	std::vector<double> kk0, mm0, vv0;				// used for mode evolution
-	std::vector<double> mm,vv					;	// used for the interpolation
-	double L   = axionField->BckGnd()->PhysSize();
-	double k0 = 6.283185307179586/L;
-	size_t nModes = axionField->Length()*2;
-	
-	if (km_use_mv_a_data)
+	double psiZero;
+	double psiPrimeZero;
+	double thetaZero;
+	double thetaPrimeZero;
+	double epsilonZero;
+	double epsilonPrimeZero;
+	if (fromLinearModes)
 	{
-		LogMsg(VERB_NORMAL,"[confKM] We use modes in m_aCpu and v_aCpu! ");
-
-		const size_t nModes = axionField->NModes();
-
-		mm.resize(nModes);
-		vv.resize(nModes);
-		kk0.resize(nModes);
-
-		double *cfield = static_cast<double*>(axionField->m_aCpu());
-		double *cvield = static_cast<double*>(axionField->v_aCpu());
-
-		for (size_t ik = 0; ik < nModes; ik++)
+		if (axionField->NModes() == 0 || axionField->m_aCpu() == nullptr
+		    || axionField->v_aCpu() == nullptr)
 		{
-			kk0[ik] = k0 * double(ik);
-			mm[ik]  = cfield[ik];
-			vv[ik]  = cvield[ik];
+			LogError("[confKM] Evolved linear modes were requested but are not allocated");
+			exit(1);
 		}
-
-		mm0 = mm;
-		vv0 = vv;
+		psiZero = static_cast<const double *>(axionField->m_aCpu())[0];
+		psiPrimeZero = static_cast<const double *>(axionField->v_aCpu())[0];
+		if (paxionFromLinearModes)
+		{
+			/* These two slots are Re(Upsilon_0), Im(Upsilon_0), not Psi/Psi'.
+			 * The theta variables are deliberately unused in this branch. */
+			thetaZero = thetaPrimeZero = 0.0;
+			epsilonZero = epsilonPrimeZero = 0.0;
+		}
+		else
+		{
+			thetaZero = psiZero/R;
+			thetaPrimeZero = (psiPrimeZero - conformalHubble*psiZero)/R;
+			if (axionField->Conformal())
+			{
+				epsilonZero = std::acos(-1.0) - thetaZero;
+				epsilonPrimeZero = -thetaPrimeZero;
+			}
+			else
+			{
+				/* kini evolves this redundant pair specifically to retain hilltop
+				 * displacements below the precision of pi-Theta. */
+				epsilonZero = *axionField->epsilonV();
+				epsilonPrimeZero = *axionField->epsilonPV();
+				thetaPrimeZero = -epsilonPrimeZero;
+			}
+		}
 	}
 	else
 	{
-		loadSpectrum("./initialspectrum.dat", kk0, mm0, vv0, mm, vv, k0, nModes);
-
-		// check the interpolation suits
-		if (kk0.back() < k0*axionField->Length()*pow(3,0.5)) {
-			LogMsg(VERB_NORMAL,"[confKM] Error! We need more modes in the UV! ");
-			LogMsg(VERB_NORMAL,"[confKM] Max provided %.2f , needed %.2f!",kk0.back(),k0*axionField->Length()*pow(3,0.5));
+		double homogeneousIC[4] = {};
+		double legacyZeroMode[2] = {};
+		int icSource = 0;
+		if (commRank() == 0)
+		{
+			if (readKmHomogeneousIC("ic.dat", homogeneousIC))
+				icSource = 1;
+			else if (prepareLinearModes
+			         && readKmLegacyZeroMode("initialspectrum.dat",
+			                                 legacyZeroMode[0], legacyZeroMode[1]))
+				icSource = 2;
+		}
+		MPI_Bcast(&icSource, 1, MPI_INT, 0, MPI_COMM_WORLD);
+		if (icSource == 0)
+		{
+			LogError("[confKM] Could not read the four-column homogeneous state from ic.dat%s",
+			         prepareLinearModes ? " or the k=0 row from initialspectrum.dat" : "");
 			exit(1);
 		}
-		if (kk0.front() != 0.0) {
-			LogMsg(VERB_NORMAL,"[confKM] Error! The lowest mode provided must be 0 ");
+
+		if (icSource == 2)
+		{
+			MPI_Bcast(legacyZeroMode, 2, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+			psiZero = legacyZeroMode[0];
+			psiPrimeZero = legacyZeroMode[1];
+			thetaZero = psiZero/R;
+			thetaPrimeZero = (psiPrimeZero - conformalHubble*psiZero)/R;
+			epsilonZero = std::acos(-1.0) - thetaZero;
+			epsilonPrimeZero = -thetaPrimeZero;
+			LogMsg(VERB_NORMAL,
+			       "[confKM] Legacy linear input: using the k=0 row of initialspectrum.dat for the homogeneous state; nonzero modes are generated analytically");
+		}
+		else
+		{
+			MPI_Bcast(homogeneousIC, 4, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+
+			/* epsilon is authoritative close to the hilltop, where pi-Theta loses
+			 * precision.  Theta and Theta' remain in the file as human-readable
+			 * redundant values and as a consistency check. */
+			epsilonZero = homogeneousIC[2];
+			epsilonPrimeZero = homogeneousIC[3];
+			thetaZero = std::acos(-1.0) - epsilonZero;
+			thetaPrimeZero = -epsilonPrimeZero;
+			const double thetaTolerance = 64.0*std::numeric_limits<double>::epsilon()
+			                            *std::max(1.0, std::abs(thetaZero));
+			const double derivativeTolerance = 64.0*std::numeric_limits<double>::epsilon()
+			                                 *std::max(1.0, std::abs(thetaPrimeZero));
+			if (std::abs(homogeneousIC[0] - thetaZero) > thetaTolerance
+			    || std::abs(homogeneousIC[1] - thetaPrimeZero) > derivativeTolerance)
+			{
+				LogMsg(VERB_NORMAL,
+				       "[confKM] WARNING: Theta inputs differ from the epsilon pair; using Theta=pi-epsilon and Theta'=-epsilonPrime");
+			}
+
+			/* As in kini, ic.dat specifies the homogeneous state at tau=1.  For
+			 * an earlier automatic start, back-evolve the massless kinetic
+			 * solution epsilon' proportional to R^-2 in radiation domination. */
+			if (eta > 0.0 && eta < 1.0)
+			{
+				const long double tau = static_cast<long double>(eta);
+				const long double epsilonOne = static_cast<long double>(epsilonZero);
+				const long double epsilonPrimeOne =
+					static_cast<long double>(epsilonPrimeZero);
+				epsilonZero = static_cast<double>(
+					epsilonOne + epsilonPrimeOne*(1.0L - 1.0L/tau));
+				epsilonPrimeZero = static_cast<double>(epsilonPrimeOne/(tau*tau));
+				thetaZero = std::acos(-1.0) - epsilonZero;
+				thetaPrimeZero = -epsilonPrimeZero;
+				LogMsg(VERB_NORMAL,
+				       "[confKM] Back-evolved tau=1 homogeneous IC to tau=%.8g",
+				       eta);
+			}
+
+			psiZero = R*thetaZero;
+			psiPrimeZero = R*(thetaPrimeZero + conformalHubble*thetaZero);
+		}
+	}
+	const double velocityScale = !paxionFromLinearModes && conformalHubble != 0.0
+	                           ? R*thetaPrimeZero/conformalHubble : 0.0;
+
+	const bool derivedK1 = myCosmos->UeC()
+	                    && std::isfinite(myCosmos->K1Mpc())
+	                    && myCosmos->K1Mpc() > 0.0;
+	const double k1Mpc = derivedK1 ? myCosmos->K1Mpc() : KM::amnesiaK1Mpc;
+	const double primordialPhiNorm =
+		KM::primordialPhiBoxNormalization(L, k1Mpc);
+
+	if (!fromLinearModes)
+	{
+		int kmTableReady = 1;
+		if (commRank() == 0)
+			kmTableReady = KM::writeTable(KM::tableFile) ? 1 : 0;
+		MPI_Bcast(&kmTableReady, 1, MPI_INT, 0, MPI_COMM_WORLD);
+		commSync();
+		if (!kmTableReady)
+		{
+			LogError("[confKM] Could not write %s", KM::tableFile);
 			exit(1);
 		}
 	}
+
+	if (prepareLinearModes)
+	{
+		const double maximumLatticeShell = std::sqrt(3.0)
+		                                 *double(axionField->Length()/2 - 1);
+		const size_t requestedModeCount = ic.kmModeCount > 0
+			? ic.kmModeCount
+			: static_cast<size_t>(std::ceil(maximumLatticeShell*modeScale)) + 2;
+		axionField->setNModes(requestedModeCount);
+		axionField->setModes();
+		const size_t modeCount = axionField->NModes();
+		const std::vector<KM::Transfer> transfers = KM::radialTransfers(
+			0.0, radialKStep, modeCount, eta);
+
+		double *psiModes = static_cast<double *>(axionField->m_aCpu());
+		double *psiPrimeModes = static_cast<double *>(axionField->v_aCpu());
+		double *psiWorkspace = static_cast<double *>(axionField->m2_aCpu());
+		double *phiZeroModes = static_cast<double *>(axionField->g_aCpu());
+		double *waveNumberModes = static_cast<double *>(axionField->k_Cpu());
+		double *waveNumberSquaredModes = static_cast<double *>(axionField->k2_Cpu());
+
+		for (size_t localMode = 0; localMode < modeCount; ++localMode)
+		{
+			const double k = radialKStep*double(localMode);
+			waveNumberModes[localMode] = k;
+			waveNumberSquaredModes[localMode] = k*k;
+			if (localMode == 0)
+			{
+				psiModes[localMode] = psiZero;
+				psiPrimeModes[localMode] = psiPrimeZero;
+				psiWorkspace[localMode] = psiZero;
+				phiZeroModes[localMode] = 0.0;
+				continue;
+			}
+			const KM::Transfer &transfer = transfers[localMode];
+			const double phiZero = primordialPhiNorm
+			                     *std::pow(k, KM::primordialKExponent);
+			phiZeroModes[localMode] = phiZero;
+			psiModes[localMode] = velocityScale*phiZero*transfer.value;
+			psiPrimeModes[localMode] = velocityScale*phiZero*(k/KM::sqrtThree)
+			                         *transfer.derivative;
+			psiWorkspace[localMode] = psiModes[localMode];
+		}
+
+		*axionField->epsilonV() = epsilonZero;
+		*axionField->epsilonPV() = epsilonPrimeZero;
+		LogMsg(VERB_NORMAL,
+		       "[confKM] Prepared %zu replicated analytical KM modes at tau %.8g with Delta k %.8g (scale %.8g per lattice interval); no 3D field requested",
+		       modeCount, eta, radialKStep, modeScale);
+		return;
+	}
+
+	/* Linear evolution always uses Psi.  The 3D field may instead use the
+	 * angular variable q=Theta-n*pi; MOM_KM converts every nonzero Fourier
+	 * mode below and these values provide the matching homogeneous mode. */
+	const bool conformalField = paxionFromLinearModes || axionField->Conformal();
+	const double storedZero = paxionFromLinearModes ? psiZero : conformalField
+	                        ? psiZero
+	                        : (1.0-double(axionField->ThetaShift()))*M_PI-epsilonZero;
+	const double storedPrimeZero = paxionFromLinearModes ? psiPrimeZero
+	                             : conformalField ? psiPrimeZero : thetaPrimeZero;
+	std::vector<double> mm(1, storedZero);
+	std::vector<double> vv;
+	if (fromLinearModes)
+	{
+		const size_t modeCount = axionField->NModes();
+		const double *psiModes = static_cast<const double *>(axionField->m_aCpu());
+		const double *psiPrimeModes = static_cast<const double *>(axionField->v_aCpu());
+		mm.assign(psiModes, psiModes + modeCount);
+		vv.assign(psiPrimeModes, psiPrimeModes + modeCount);
+		mm[0] = storedZero;
+	}
+
+	AxionFFT::initPlan(axionField, FFT_PSPEC_AX, FFT_FWDBCK, "pSpecAx");
 	/* Generate axion in momentum space */
 	prof.start();
 	LogMsg(VERB_NORMAL,"[GEN] Create KM axion field! ");
@@ -1252,8 +1523,64 @@ void	ConfGenerator::confKM(Cosmos *myCosmos, Scalar *axionField)
 		mass  = (mAR)^2
 		ct    = eta*/
 
-		double eta = (*axionField->zV());
-		double R   = (*axionField->RV());
+		const bool interpolatesOscillatoryModes = fromLinearModes;
+		const double radialPhaseStep = std::abs(radialKStep*eta);
+		const double maximumShell = std::sqrt(3.0)
+		                          *std::max(0.0, 0.5*axionField->Length() - 1.0);
+		if (interpolatesOscillatoryModes && maximumShell*radialPhaseStep > 1.0)
+		{
+			LogMsg(VERB_NORMAL,
+			       "[confKM] WARNING: %s are linearly interpolated in |k| in the subhorizon oscillatory regime (max k*eta = %.3g; phase step per radial bin %.3g). Errors may be large unless this step is much smaller than one.",
+			       "psi/psi'", maximumShell*radialPhaseStep,
+			       radialPhaseStep);
+		}
+
+	std::vector<double> kmTableStorage;
+	const size_t fftBytes = axionField->Length()*axionField->Depth()
+	                      *(axionField->Length()+2)*axionField->Precision();
+
+	if (!fromLinearModes)
+		kmTableStorage.resize(2*KM::tableSize);
+
+#ifdef USE_GRAV
+	const size_t gravityCapacity = axionField->eSize()*axionField->Precision();
+	if (fftBytes > gravityCapacity)
+	{
+		LogError("[confKM] Gravity storage is too small for the padded FFT (%zu > %zu bytes)",
+		         fftBytes, gravityCapacity);
+		exit(1);
+	}
+
+	mopa.gp = axionField->gravCpu();
+	mopa.gpp = axionField->gravPCpu();
+#endif
+
+	if (!fromLinearModes)
+	{
+		int kmTableLoaded = KM::loadTable(KM::tableFile, kmTableStorage.data(),
+		                                  kmTableStorage.size()*sizeof(double)) ? 1 : 0;
+		int kmTableLoadedEverywhere = 0;
+		MPI_Allreduce(&kmTableLoaded, &kmTableLoadedEverywhere, 1, MPI_INT,
+		              MPI_MIN, MPI_COMM_WORLD);
+		if (!kmTableLoadedEverywhere)
+		{
+			LogError("[confKM] Could not load %s into the KM transfer workspace",
+			         KM::tableFile);
+			exit(1);
+		}
+	}
+
+	mopa.kmPsiTable = kmTableStorage.empty() ? nullptr : kmTableStorage.data();
+	mopa.kmPsiPrimeXTable = kmTableStorage.empty()
+	                       ? nullptr : kmTableStorage.data() + KM::tableSize;
+	mopa.kmPhiNorm = primordialPhiNorm;
+	mopa.kmPhiKExponent = KM::primordialKExponent;
+	mopa.kmVelocity = velocityScale;
+	mopa.kmAnalyticIc = !fromLinearModes;
+	mopa.kmModeScale = modeScale;
+	mopa.kmConformal = conformalField;
+	mopa.kmScaleFactor = R;
+	mopa.kmConformalHubble = conformalHubble;
 
 		double par1 = k0*k0;
 		double par2 = axionField->AxionMassSq()*R*R;
@@ -1261,18 +1588,22 @@ void	ConfGenerator::confKM(Cosmos *myCosmos, Scalar *axionField)
 		mopa.mass2 = par2;
 		mopa.ct    = eta;
 		mopa.mocoty = MOM_KM;          // specific filling modes
-		mopa.mfttab = mm;              // table of mode amplitudes
-		if (km_use_mv_a_data)
-			mopa.vfttab = vv;          // evolved mode velocities at the same time
-		mopa.k0     = vv[0];           // amplitude of 0-mode velocity
+		mopa.mfttab = std::move(mm);   // table of mode amplitudes
+		if (fromLinearModes)
+			mopa.vfttab = std::move(vv); // evolved mode velocities at the same time
+		mopa.k0     = storedPrimeZero;  // homogeneous velocity in the selected representation
 		mopa.cmplx = false;            // we will do R2C
 		mopa.randommom = ic.randommom; // amplitudes/phases randomised
 		mopa.mp = axionField->m2Cpu(); // for ctheta
 		mopa.vp = axionField->vCpu();  // for ctheta'
-		if (km_use_mv_a_data || ic.mode0 > 0)
-			mopa.setmom0 = true;       // preserve an evolved or explicitly fixed 0 mode
+		mopa.setmom0 = true;
 
 	momConf(axionField, mopa);
+	LogMsg(VERB_NORMAL, "[confKM] Generated 3D m/v as %s%s",
+	       paxionFromLinearModes ? "Re(Upsilon)/Im(Upsilon)"
+	                              : conformalField ? "Psi/Psi'" : "Theta/Theta'",
+	       (!paxionFromLinearModes && !conformalField)
+	           ? " with an integer-pi zero-mode shift" : "");
 
 	prof.stop();
 	prof.add("momConf", 0., axionField->Size()*axionField->DataSize()*1e-9);
@@ -1329,216 +1660,41 @@ void	ConfGenerator::confKM(Cosmos *myCosmos, Scalar *axionField)
 		size_t	fOff = sl*pl;
 		memmove	(vs+oOff, m2+fOff, dl);
 	}
+	if (paxionFromLinearModes)
+	{
+		/* FIELD_PAXION keeps a ghosted imaginary field.  The axion Fourier
+		 * workspace above is unghosted, so place it exactly as axionToPaxion
+		 * does before changing the public field type. */
+		memmove(vs + axionField->getNg()*axionField->Surf()*axionField->Precision(),
+		        vs, axionField->Size()*axionField->Precision());
+		axionField->setField(FIELD_PAXION);
+		axionField->setPaxionMode(false);
+	}
+
+	#ifdef USE_GRAV
+	LogMsg(VERB_NORMAL,"[confKM] Move Phi modes to m2, transform and unpad");
+	memmove(m2, axionField->gravCpu(), fftBytes);
+	myPlan.run(FFT_BCK);
+	for (size_t sl=0; sl<ss; ++sl)
+	{
+		memmove(static_cast<char *>(axionField->gravStart()) + sl*dl,
+		        m2 + sl*pl, dl);
+	}
+
+	LogMsg(VERB_NORMAL,"[confKM] Move Phi' modes to m2, transform and unpad");
+	memmove(m2, axionField->gravPCpu(), fftBytes);
+	myPlan.run(FFT_BCK);
+	for (size_t sl=0; sl<ss; ++sl)
+	{
+		memmove(static_cast<char *>(axionField->gravPStart()) + sl*dl,
+		        m2 + sl*pl, dl);
+	}
+	axionField->exchangeGravityGhosts(false);
+	axionField->exchangeGravityGhosts(true);
+#endif
 	prof.stop();
 	prof.add("unpad", 0., axionField->Size()*axionField->DataSize()*1e-9);
 
-
-	if ((myCosmos->ICData().linmodevol) && !km_use_mv_a_data ){
-
-		LogMsg(VERB_NORMAL,"[GENKM] We fill initial conditions for modes and k table ");
-
-		size_t calamar = mm0.size();
-
-		// we assume psik mm[i] = -1/2 theta'/calH Phi(0) R
-		// Phi(0) = 2 mm[i] / VEL
-		axionField->setNModes(vv0.size());
-		axionField->setModes();
-
-		double *cfield = static_cast<double*>(axionField->m_aCpu());
-		double *cvield = static_cast<double*>(axionField->v_aCpu());
-		double *k_     = static_cast<double*>(axionField->k_Cpu());
-		double *k2_    = static_cast<double*>(axionField->k2_Cpu());
-		double *gfield = static_cast<double*>(axionField->g_aCpu());
-
-
-		const bool physicalKmIC = myCosmos->ICData().km_ic_physical;
-		const double Rini = *axionField->RV();
-		const double Hini = axionField->BckGnd()->Rp(*axionField->zV());
-		const double thetaPrime1 = physicalKmIC ? vv0[0] : vv0[0]-mm0[0];
-		const double VEL1 = physicalKmIC
-			? (Hini != 0.0 ? Rini*thetaPrime1/Hini : 0.0)
-			: thetaPrime1;
-		double w,C,S,phik0;
-
-		/* Version with Unnormalised modes */
-		if (0) {
-			LogMsg(VERB_NORMAL,"[GENKM] Initialise %d modes with vel = %.2f Phi(0) = 1",calamar,VEL1);
-			for (size_t i = 1; i < calamar; i++) {
-				k_[i]     = kk0[i];   // or dk*i if you prefer
-				k2_[i]    = kk0[i]*kk0[i];
-				// neglect the mass in the ICs
-				w         = k_[i];
-				C         = cos(w*eta);
-				S         = -sin(w*eta);
-				gfield[i] = 1.0;
-				cfield[i] = -0.5*VEL1*C;
-				cvield[i] = -0.5*VEL1*S*w;
-
-
-				if (i%10 == 0)
-				LogMsg(VERB_PARANOID,
-				       "[GENKM] set mode %zu k %.3e m %.3e v %.3e g %.3e",
-				       i, k_[i], cfield[i], cvield[i], gfield[i]);
-			}
-		}
-		/* Here we normalise the modes to read and compare with spectra
-		and build an easy estimate of <theta_k^2>
-		to do it we follow the steps we do to build the m,v field on disk
-			sc = sqrt(nx^2+ny^2+nz^2)
-			w  = sqrt(modP*kcrit+m2)       sqrt(n^2 k0^2 + mc^2)
-			phase = w*ct
-			C,S = cos phase, - sin phase
-			b = (int) sc
-			m = m(as function of n, read or prepared)[b] * C * random
-			v = m(as function of n, read or prepared)[b] * S * same random * w
-			- --- - --- I think the mass should NOT be there! - --- - ---
-			m0,v0 are not changed by volumes or N-factors
-
-			To interpret initial conditions.
-				The kin-mis-program gives
-					m = ((0.44 2pi^2 As)/(9 L k))^1/2 VEL1
-						= 4.5 * 10**-5 * (L*k[1:])**(-3/2) * vheta1
-					recall this is
-					m = -0.5 thetadot_1 phik_1 R_1/H_1      (R_1=1, we took phik_(1=0))
-					phi0^2 = As (k/kpivot)^(ns-1) (2/3)^2 2pi^2/k^3 1/V
-					m = -1/3 (theta_1/H_1) (As 0.44 2pi^2/(Lk)^3)^1/2
-					from m we can calculate the value of phi_0 assumed
-					phi_0 = phik_1 = m/(-0.5 thetadot_1/H_1)
-					problem for v->0!
-					phi_0 = As (k/kpivot)^(ns-1) (2/3)^2 2pi^2/k^3 1/V
-		*/
-		if (1){
-			double prefa = std::sqrt(2.1e-9 * 0.44 * 9.0/9.0 * 3.14159 / (L*L*L) );
-			double accu = 0.0;
-			LogMsg(VERB_NORMAL,"[GENKM] Initialise %d modes with vel = %.2f Phi(0) = adiabatic",calamar,VEL1);
-			for (size_t i = 1; i < calamar; i++) {
-				k_[i]     = kk0[i];   // or dk*i if you prefer
-				k2_[i]    = kk0[i]*kk0[i];
-				w         = k_[i];
-				/* This expression is off by O(1) */
-				C         = cos(w*eta);
-				S         = -sin(w*eta);
-				phik0     = prefa / std::sqrt(w*w*w);
-				gfield[i] = phik0;
-				cfield[i] = -0.5*VEL1*C*phik0;
-				cvield[i] = -0.5*VEL1*S*phik0*w;
-				if (physicalKmIC)
-					cvield[i] += Hini*cfield[i];
-
-				// approximation
-				accu += cfield[i]*cfield[i]*4*3.14159*i*i;
-
-				if (i%10 == 0)
-				LogMsg(VERB_PARANOID,
-							 "[GENKM] set mode %zu k %.3e m %.3e v %.3e g %.3e",
-							 i, k_[i], cfield[i], cvield[i], gfield[i]);
-			}
-			if (physicalKmIC)
-			{
-				cfield[0] = Rini*mm0[0];
-				cvield[0] = Rini*(vv0[0] + Hini*mm0[0]);
-			}
-			else
-			{
-				cfield[0] = mm0[0];
-				cvield[0] = vv0[0];
-			}
-			gfield[0] = 0.0;
-
-			/*
-			 * Keep an independent representation of the homogeneous mode.
-			 * Near the hilltop, deriving theta0' from psi0'-H*psi0 loses
-			 * precision through cancellation.  The mode propagator therefore
-			 * evolves epsilon0 = pi-theta0 and epsilon0' directly.
-			 */
-			const double thetaZero = cfield[0]/Rini;
-			const double thetaPrimeZero =
-				(cvield[0] - Hini*cfield[0])/Rini;
-			*axionField->epsilonV() = std::acos(-1.0) - thetaZero;
-			*axionField->epsilonPV() = -thetaPrimeZero;
-
-			/* check fluctuations
-			calculate directly from m,v fields and from cfield,vfield*/
-
-			LogMsg(VERB_NORMAL,"fluctuations theta^2 estimated %.5e",accu);
-
-			double acca = 0.0;
-			double mean = 0.0;
-			double no   = 0.0;
-
-			if (axionField->Precision()==FIELD_SINGLE)
-			{
-				float *field = static_cast<float*>(axionField->mStart());
-				for (size_t idx = 0; idx < axionField->Size(); idx++)
-					{
-						float t = field[idx];
-
-						if (!std::isfinite(t))
-						{
-							LogMsg(VERB_NORMAL,
-								"[ERROR] field[%zu] = %.8e is not finite",
-								idx, double(t));
-							break;
-						}
-
-						mean += (double) t;
-						acca += t*t;
-						no += 1.0;
-					}
-			} else {
-				double *field = static_cast<double*>(axionField->mStart());
-				for (size_t idx = 0; idx < axionField->Size(); idx++)
-					{
-						double t = field[idx];
-
-						if (!std::isfinite(t))
-						{
-							LogMsg(VERB_NORMAL,
-								"[ERROR] field[%zu] = %.8e is not finite",
-								idx, double(t));
-							break;
-						}
-
-						mean += t;
-						acca += t*t;
-						no += 1.0;
-					}
-			}
-				
-
-
-
-			if (!std::isfinite(mean))
-				LogMsg(VERB_NORMAL,"[ERROR] mean became NaN/Inf");
-
-			if (!std::isfinite(acca))
-				LogMsg(VERB_NORMAL,"[ERROR] acca became NaN/Inf");
-
-			mean /= no;
-
-			double var = acca/no - mean*mean;
-
-			if (!std::isfinite(var))
-			{
-				LogMsg(VERB_NORMAL,
-					"[ERROR] var = %.8e acca = %.8e no = %.8e mean = %.8e",
-					var, acca, no, mean);
-			}
-
-			double std = sqrt(var);
-
-			if (!std::isfinite(std))
-			{
-				LogMsg(VERB_NORMAL,
-					"[ERROR] std = %.8e var = %.8e",
-					std, var);
-			}
-
-			LogMsg(VERB_NORMAL,"fluctuations theta^2 measured %.5e", var);
-
-		}
-
-	} //end linmodeevol
 
 	/* If saxion was specified, convert axion only to saxion
 	and add ... possibly ... string network
@@ -2374,99 +2530,22 @@ void	ConfGenerator::axby(FieldIndex ftipo1, FieldIndex ftipo2, double a, double 
 	return;
 } //end mulmul
 
-/* Utils for the reading of spectra */
-
-double ConfGenerator::interp1(double x,
-                      const std::vector<double> &xx,
-                      const std::vector<double> &yy)
-{
-	if (x <= xx[0]) return yy[0];
-	for (size_t i = 1; i < xx.size(); i++) {
-		if (x <= xx[i]) {
-			double t = (x - xx[i-1])/(xx[i]-xx[i-1]);
-			return yy[i-1] + t*(yy[i]-yy[i-1]);
-		}
-	}
-	return yy.back();
-}
-
-void ConfGenerator::loadSpectrum(const char *fname,
-                         std::vector<double> &kk0,
-                         std::vector<double> &mm0,
-                         std::vector<double> &vv0,
-                         std::vector<double> &mm,
-                         std::vector<double> &vv,
-                         double dk,
-                         int nModes)
-{
-	FILE *f = fopen(fname,"r");
-	if (f == nullptr) {
-		printf("Cannot open %s\n", fname);
-		exit(1);
-	}
-
-	char line[1024];
-	int idx = 0;
-	int hasK = -1;
-
-	kk0.clear();
-	mm0.clear();
-	vv0.clear();
-	mm.clear();
-	vv.clear();
-
-	while (fgets(line, sizeof(line), f) != nullptr) {
-
-		if (line[0]=='#' || line[0]=='\n' || line[0]=='\0')
-			continue;
-
-		double a,b,c;
-		int n = sscanf(line,"%lf %lf %lf",&a,&b,&c);
-		if (n < 2) continue;
-
-		if (hasK < 0)
-			hasK = (n == 3);
-
-		if (hasK) {
-			kk0.push_back(a);
-			mm0.push_back(b);
-			vv0.push_back(c);
-			// LogMsg(VERB_PARANOID," [load]read k %.3e m %.3e v %.3e !",a,b,c);
-		} else {
-			kk0.push_back(dk*idx);
-			mm0.push_back(a);
-			vv0.push_back(b);
-			// LogMsg(VERB_PARANOID," [load]read k %.3e m %.3e v %.3e !",dk*idx,a,b);
-		}
-
-		idx++;
-	}
-
-	fclose(f);
-
-	for (int i = 0; i < nModes; i++) {
-		double k = dk*i;
-		mm.push_back(interp1(k, kk0, mm0));
-		vv.push_back(interp1(k, kk0, vv0));
-		if ((i%100) == 0 || i == nModes-1)
-			LogMsg(VERB_PARANOID," [load] set (%d) k %.3e m %.3e v %.3e !",i,k,mm.back(),vv.back());
-	}
-}
-
-
-
 void	genConf	(Cosmos *myCosmos, Scalar *field)
 {
 	LogMsg  (VERB_NORMAL, "[GEN] Called configurator generator II");
 	LogFlush();
 
 	auto	cGen = std::make_unique<ConfGenerator> (myCosmos, field);
+	const bool kmLinearOnly = myCosmos->ICData().cType == CONF_KM
+	                       && myCosmos->ICData().linmodevol
+	                       && !myCosmos->ICData().kmFromLinearModes;
 
 	switch (field->Device())
 	{
 		case DEV_CPU:
 			cGen->runCpu ();
-			field->exchangeGhosts(FIELD_M);
+			if (!kmLinearOnly)
+				field->exchangeGhosts(FIELD_M);
 			break;
 
 		case DEV_GPU:
@@ -2475,7 +2554,11 @@ void	genConf	(Cosmos *myCosmos, Scalar *field)
 			field->setDev(DEV_CPU);
 			cGen->runCpu ();
 			field->setDev(DEV_GPU);
-			field->transferDev(FIELD_MV);
+			if (!kmLinearOnly)
+			{
+				field->transferDev(FIELD_MV);
+				field->transferGravityDev();
+			}
 			break;
 
 		default:

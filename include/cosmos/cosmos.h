@@ -30,6 +30,10 @@
 
 		bool	   	ueCosm;		
 		double	   	fA;
+		double		etaOne;
+		double		scaleFactorOne;
+		double		hubbleOne;
+		double		k1Mpc;
 
 		bool		fat;
 		double		maa;
@@ -38,7 +42,7 @@
 		public:
 
 			 Cosmos() : lSize(0.0), lambda(-1.e8), lz2e(2.0), indi3(-1.e8), gamma(-1.e8), dectime(-1.0), nQcd(-1.e8), nQcdr(-1.e8), zThRes(-1.e8), zRestore(-1.e8),
-			 pot(V_NONE), frw(1.0), mink(false), ueCosm(false), fat(false), maa(-1.0) {}
+			 pot(V_NONE), frw(1.0), mink(false), ueCosm(false), fA(0.0), etaOne(0.0), scaleFactorOne(0.0), hubbleOne(0.0), k1Mpc(0.0), fat(false), maa(-1.0) {}
 
 		double&   ZThRes  ()	{ return zThRes;   }
 		double&   ZRestore()	{ return zRestore; }
@@ -58,6 +62,11 @@
 		double&   RPQ     ()	{ return R_PQ;      }
 		bool&     FAT     ()	{ return fat;   }
 		double&   MAa    ()	    { return maa;      }
+		double&   FA     ()	    { return fA;       }
+		double&   EtaOne ()	    { return etaOne;   }
+		double&   ROne   ()	    { return scaleFactorOne; }
+		double&   HOne   ()	    { return hubbleOne; }
+		double&   K1Mpc  ()     { return k1Mpc; }
 
 		IcData&   ICData  ()	{ return icdatastruc;}
 

@@ -3,5 +3,8 @@
 
 	#include "scalar/scalarField.h"
 
+	/* Representation-independent public entry point. */
+	void	axionToPaxion	(Scalar *field );
+	/* Backwards-compatible name used by older programs. */
 	void	thetaToPaxion	(Scalar *field );
 #endif

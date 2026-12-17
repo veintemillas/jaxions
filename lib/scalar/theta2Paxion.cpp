@@ -54,9 +54,11 @@ void	Theta2Paxion::runCpu	()
 
 using namespace profiler;
 
-void	thetaToPaxion	(Scalar *field)
+void	axionToPaxion	(Scalar *field)
 {
-	LogMsg  (VERB_NORMAL, "Called thetaToPaxion ");
+	LogMsg  (VERB_NORMAL, "Called axionToPaxion (%s, shift %d)",
+	         field->Conformal() ? "conformal theta" : "angular theta",
+	         field->ThetaShift());
 	Profiler &prof = getProfiler(PROF_SCALAR);
 
 	Folder munge(field);
@@ -108,4 +110,9 @@ void	thetaToPaxion	(Scalar *field)
 	// resetPropagator(field);
 
 	return;
+}
+
+void	thetaToPaxion	(Scalar *field)
+{
+	axionToPaxion(field);
 }

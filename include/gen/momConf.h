@@ -3,5 +3,5 @@
 
 	#include "scalar/scalarField.h"
 
-	void	momConf (Scalar *field, MomParms mopa);
+	void	momConf (Scalar *field, const MomParms &mopa);
 #endif

@@ -29,7 +29,11 @@ double indi3  = 1.0;
 double msa    = 1.5;
 double lz2e   = 0.0;
 double wDz    = 0.8;
-double paxionRatio = 1.0;
+/* kini transition policy: 0 automatic, >0 fixed handoff time, <0 linear only. */
+double ct3D   = 0.0;
+long long randomSeed = -1;
+int thetaRepresentation = -1;
+double paxionRatio = 0.0;
 double paxionTime  = -1.0;
 int    fIndex = -1;
 int    fIndex2 = 0;
@@ -95,7 +99,7 @@ bool spectral = false;
 bool fpectral = false;
 bool linmodevol = false;
 bool lme_no_rhs = false;
-bool km_use_mv_a_data = false;
+bool paxion_no_rhs = false;
 bool mink			= false;
 bool aMod     = false;
 bool doMend   = true;
@@ -304,8 +308,14 @@ void	PrintUsage(char *name)
 	printf("  --cax                         Uses a compact axion ranging from -pi to pi (default, the axion is non-compact).\n");
 	printf("  --zi    [float]               Initial value of the conformal time z (default 0.5).\n");
 	printf("  --zf    [float]               Final value of the conformal time z (default 1.0).\n");
-	printf("  --paxionratio [float]         kini: theta->paxion when kmax/(m_a R) is below this value (default 1; 0 disables).\n");
+	printf("  --ct3D  [float]               kini: >0 fixes the linear-to-3D transition time; 0 uses the automatic fluctuation criterion; <0 disables the 3D transition.\n");
+	printf("  --linmodevol                  kini: remain in radial linear modes until --zf; a positive --ct3D takes precedence.\n");
+	printf("  --theta-representation [auto/conformal/angular]\n");
+	printf("                                kini: override the KM 3D field representation (default auto).\n");
+	printf("  --randomseed [integer]        Fix the momentum-generator random realization.\n");
+	printf("  --paxionratio [float]         kini: enable theta->paxion when kmax/(m_a R) is below this value (default disabled).\n");
 	printf("  --paxiontime  [float]         kini: force theta->paxion at this conformal time (default disabled).\n");
+	printf("  --paxion-no-rhs               kini: disable the metric/radiation source only after the paxion handoff.\n");
 	printf("  --Rc    [float]               Critical value of scale factor R, (mass_A^2 = constant for R>Rc) (default 1.e5).\n");
 	printf("  --lsize [float]               Physical size of the system (default 4.0).\n");
 	printf("  --qcd   [float]               Exponent of topological susceptibility (default 7).\n");
@@ -481,6 +491,7 @@ void	PrintMEoptions()
 	printf("\nOptions for Measurement\n\n");
 
 	printf("--meas [int]                Sum of integers.\n\n");
+	printf("--nbinsspec [int]           Number of spectrum bins; kini also uses this as the requested number of evolved radial modes at fixed kmax.\n\n");
 
 	printf("--------------------------------------------------\n");
 	printf("  BINs\n");
@@ -510,6 +521,7 @@ void	PrintMEoptions()
 	printf("  Saxion Number spectrum (K+G+V)      131072 \n\n");
 
 	printf("  Axion Number spectrum (K+G+V)        65536 \n");
+	printf("  Gravity Phi/Phi' statistics        2097152 \n");
 	printf("  --spKGV [int]             Sum of integers.\n");
 	printf("    Kinetic                                1 \n");
 	printf("    Gradient                               2 \n");
@@ -728,7 +740,7 @@ int	parseArgs (int argc, char *argv[])
 	icdatst.smvarType = CONF_RAND;
 	icdatst.mocoty    = MOM_MEXP2;
 	icdatst.randommom = true;
-	icdatst.km_ic_physical = false;
+	icdatst.kmInitialIsTheta = false;
 	icdatst.fieldindex=FIELD_NO;
 	// Axiton tracker info. default: disabled
 	icdatst.axtinfo.nMax = -1;
@@ -1235,6 +1247,23 @@ int	parseArgs (int argc, char *argv[])
 		{
 			icdatst.randommom = false;
 		       	PARSE1;
+		}
+
+		if (!strcmp(argv[i], "--randomseed"))
+		{
+			if (i+1 == argc)
+			{
+				printf("Error: I need a non-negative integer random seed.\n");
+				exit(1);
+			}
+			char *end = nullptr;
+			randomSeed = strtoll(argv[i+1], &end, 10);
+			if (end == argv[i+1] || *end != '\0' || randomSeed < 0)
+			{
+				printf("Error: --randomseed must be a non-negative integer.\n");
+				exit(1);
+			}
+			PARSE2;
 		}
 
 		if (!strcmp(argv[i], "--alpha"))
@@ -1790,6 +1819,38 @@ int	parseArgs (int argc, char *argv[])
 			if (paxionRatio < 0.0)
 			{
 				printf("Error: --paxionratio must be non-negative.\n");
+				exit(1);
+			}
+			PARSE2;
+		}
+
+		if (!strcmp(argv[i], "--ct3D"))
+		{
+			if (i+1 == argc)
+			{
+				printf("Error: I need a conformal time for the linear-to-3D transition.\n");
+				exit(1);
+			}
+			ct3D = atof(argv[i+1]);
+			PARSE2;
+		}
+
+		if (!strcmp(argv[i], "--theta-representation"))
+		{
+			if (i+1 == argc)
+			{
+				printf("Error: I need auto, conformal, or angular after --theta-representation.\n");
+				exit(1);
+			}
+			if (!strcmp(argv[i+1], "auto"))
+				thetaRepresentation = -1;
+			else if (!strcmp(argv[i+1], "conformal") || !strcmp(argv[i+1], "psi"))
+				thetaRepresentation = 0;
+			else if (!strcmp(argv[i+1], "angular") || !strcmp(argv[i+1], "theta"))
+				thetaRepresentation = 1;
+			else
+			{
+				printf("Error: --theta-representation accepts auto, conformal, or angular.\n");
 				exit(1);
 			}
 			PARSE2;
@@ -2641,6 +2702,12 @@ int	parseArgs (int argc, char *argv[])
 			PARSE1;
 		}
 
+    if (!strcmp(argv[i], "--paxion-no-rhs"))
+		{
+			paxion_no_rhs = true;
+			PARSE1;
+		}
+
 		if (!strcmp(argv[i], "--restart"))
 		{
 			restart_flag = true;
@@ -3005,6 +3072,7 @@ if (icdatst.cType == CONF_SMOOTH )
   icdatst.fType = fTypeP;
   icdatst.linmodevol = linmodevol;
   icdatst.lme_no_rhs = lme_no_rhs;
+  icdatst.paxion_no_rhs = paxion_no_rhs;
 
 	//- information needs to be passed onto measurement files
  	deninfa.sliceprint = slicepp;

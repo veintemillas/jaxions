@@ -18,6 +18,11 @@
 	#endif
 
 	#include "propagator/propThetaXeon.h"
+	#include "propagator/propPaxionMode.h"
+#ifdef USE_GRAV
+	#include "propagator/propThetaGravityXeon.h"
+	#include "propagator/propPaxionGravityXeon.h"
+#endif
 	#include "propagator/laplacian.h"
 	#include "propagator/sPropXeon.h"
 	#include "propagator/fsPropXeon.h"
@@ -33,6 +38,7 @@
 		#include <cuda_device_runtime_api.h>
 		#include "propagator/propGpu.h"
 		#include "propagator/propThetaGpu.h"
+		#include "propagator/propThetaModeGpu.h"
 		#include "propagator/propPaxGpu.h"
 	#endif
 
@@ -75,20 +81,37 @@
 
 
 		inline void	tRunCpu	(const double)	override;	// Axion propagator
+#ifdef USE_GRAV
+		inline void	tGravRunCpu(const double);		// Coupled theta + Phi CPU propagator
+#endif
 		inline void	tRunGpu	(const double)	override;
 		inline void	tSpecCpu(const double)	override;	// Axion spectral propagator
 		inline void	tFpecCpu(const double)	override;	// Axion spectral propagator exeriment
 
 		inline void	tModeRunCpu	(const double)	override;	// Axion linear Mode propagator
+#ifdef USE_GPU
+		inline void	tModeRunGpu	(const double);	             // Axion linear modes, GPU
+#endif
+		inline void	pModeRunCpu	(const double);             // Paxion linear modes
+#ifdef USE_GPU
+		inline void	pModeRunGpu	(const double);             // Paxion linear modes, GPU
+#endif
 
 		inline void	nRunCpu	(const double)	override;			// Naxion propagator
 
 		inline void	pRunCpu	(const double)	override;			// Paxion propagator
 		inline void	pRunGpu	(const double)	override;			// Paxion propagator
+#ifdef USE_GRAV
+		inline void pGravRunCpu(const double);                 // Paxion + external Phi
+		inline void pGravRunGpu(const double);                 // Paxion + external Phi
+#endif
 
 		inline void	lowCpu	(const double)	override;	// Lowmem only available for saxion non-spectral
 		inline void	lowGpu	(const double)	override;
 		inline void tlowGpu  (const double)  override;      // Lowmem GPU theta useful for serverGPUs
+#ifdef USE_GRAV
+		inline void tGravLowGpu(const double);              // Coupled theta + Phi lowmem GPU
+#endif
 
 		inline double	cFlops	(const PropcType)	override;
 		inline double	cBytes	(const PropcType)	override;
@@ -113,6 +136,23 @@
 		zBest = zBlock = Lz;
 
 		gravity = false;
+
+#ifdef USE_GRAV
+		/* Linear radial modes do not own 3D gravity fields.  Spatial gravity
+		 * supports theta and the WKB paxion amplitude; other field types remain
+		 * deliberately unavailable in a USE_GRAV build. */
+		const bool thetaGravity = field->Field() == FIELD_AXION
+		                       || field->Field() == FIELD_AXION_MOD;
+		const bool paxionGravity = field->Field() == FIELD_PAXION;
+		const bool supportedGravity = spec == PROPC_BASE &&
+			((thetaGravity && (field->Device() == DEV_CPU ||
+			  (field->Device() == DEV_GPU && (field->LowMemGPU() || field->LowMem()))))
+			 || (paxionGravity && (field->Device() == DEV_CPU || field->Device() == DEV_GPU)));
+		if (spec != PROP_MODES && !supportedGravity) {
+			LogError("USE_GRAV supports spatial theta and paxion propagators only");
+			exit(1);
+		}
+#endif
 
 		switch (spec){
 			case PROPC_SPEC:
@@ -162,7 +202,31 @@
 					break;
 
 			case PROP_MODES:
-				propAxion  = [this](const double dz) { this->tModeRunCpu(dz); };
+				if (field->PaxionMode())
+#ifdef USE_GPU
+				{
+					if (field->Device() == DEV_GPU)
+						propAxion = [this](const double dz) { this->pModeRunGpu(dz); };
+					else
+						propAxion = [this](const double dz) { this->pModeRunCpu(dz); };
+				}
+#else
+					propAxion = [this](const double dz) { this->pModeRunCpu(dz); };
+#endif
+				else
+#ifdef USE_GPU
+				{
+					if (field->Device() == DEV_GPU)
+					{
+						LogMsg(VERB_NORMAL,"[KM] Linear theta modes: GPU");
+						propAxion = [this](const double dz) { this->tModeRunGpu(dz); };
+					}
+					else
+						propAxion = [this](const double dz) { this->tModeRunCpu(dz); };
+				}
+#else
+					propAxion = [this](const double dz) { this->tModeRunCpu(dz); };
+#endif
 			break;
 			default:
 			case PROPC_BASE:
@@ -170,24 +234,49 @@
 					case	DEV_CPU:
 						if (field->LowMem()) {
 							propSaxion = [this](const double dz) { this->lowCpu(dz); };
+#ifdef USE_GRAV
+							propAxion  = [this](const double dz) { this->tGravRunCpu(dz); };
+							propPaxion = [this](const double dz) { this->pGravRunCpu(dz); };
+#else
 							propAxion  = [this](const double dz) { this->tRunCpu(dz); };
+#endif
 						} else {
 							propSaxion = [this](const double dz) { this->sRunCpu(dz); };
+#ifdef USE_GRAV
+							propAxion  = [this](const double dz) { this->tGravRunCpu(dz); };
+#else
 							propAxion  = [this](const double dz) { this->tRunCpu(dz); };
+#endif
 							propNaxion = [this](const double dz) { this->nRunCpu(dz); };
+#ifdef USE_GRAV
+							propPaxion = [this](const double dz) { this->pGravRunCpu(dz); };
+#else
 							propPaxion = [this](const double dz) { this->pRunCpu(dz); };
+#endif
 						}
 						break;
 
 					case	DEV_GPU:
 						if (field->LowMemGPU() || field->LowMem()) {
 							propSaxion = [this](const double dz) { this->lowGpu(dz); };
+#ifdef USE_GRAV
+							propAxion  = [this](const double dz) { this->tGravLowGpu(dz); };
+#else
 							propAxion  = [this](const double dz) { this->tlowGpu(dz); };
+#endif
+#ifdef USE_GRAV
+							propPaxion = [this](const double dz) { this->pGravRunGpu(dz); };
+#else
 							propPaxion = [this](const double dz) { this->pRunGpu(dz); };
+#endif
 						} else {
 							propSaxion = [this](const double dz) { this->sRunGpu(dz); };
 							propAxion  = [this](const double dz) { this->tRunGpu(dz); };
+#ifdef USE_GRAV
+							propPaxion = [this](const double dz) { this->pGravRunGpu(dz); };
+#else
 							propPaxion = [this](const double dz) { this->pRunGpu(dz); };
+#endif
 						}
 						break;
 
@@ -440,6 +529,75 @@
 	#endif
 	}
 
+#ifdef USE_GRAV
+	template<const int nStages, const PropStage lastStage, VqcdType VQcd>
+	void PropClass<nStages, lastStage, VQcd>::tGravLowGpu(const double dz) {
+#ifdef USE_GPU
+		PropParms ppar;
+		loadparms(&ppar, axion);
+		const uint uS = ppar.Ng*S, uV = V, ext = uV+uS;
+		double *z = axion->zV();
+		double *cD = d;
+		const bool wMod = axion->Field() == FIELD_AXION_MOD;
+		auto kick = [&](const uint begin, const uint end, const double coefficient,
+		                cudaStream_t &stream) {
+			if (axion->Conformal())
+				updateVThetaGravityGpu(axion->mGpu(), axion->vGpu(),
+					axion->gravGpu(), axion->gravPGpu(), ppar, dz, coefficient,
+					begin, end, precision, stream, wMod);
+			else
+				updateVThetaAngularGravityGpu(axion->mGpu(), axion->vGpu(),
+					axion->gravGpu(), axion->gravPGpu(), ppar, dz, coefficient,
+					begin, end, precision, stream, wMod, axion->ThetaShift());
+		};
+
+		if (lastStage == PROP_FIRST) {
+			const double d0 = d[0];
+			updateMThetaGravityGpu(axion->mGpu(), axion->vGpu(),
+				axion->gravGpu(), axion->gravPGpu(), ppar, dz, d0,
+				uS, ext, precision, ((cudaStream_t *)axion->Streams())[2]);
+			*z += dz*d0;
+			axion->updateR();
+			cD = &(d[1]);
+			cudaDeviceSynchronize();
+		}
+
+		#pragma unroll
+		for (int s=0; s<nStages; ++s) {
+			loadparms(&ppar, axion);
+			const double c1 = c[s], d1 = cD[s];
+			kick(2*uS, uV, c1, ((cudaStream_t *)axion->Streams())[2]);
+			axion->exchangeGhosts(FIELD_M);
+			axion->exchangeGravityGhosts(false);
+			kick(uS, 2*uS, c1, ((cudaStream_t *)axion->Streams())[0]);
+			kick(uV, ext, c1, ((cudaStream_t *)axion->Streams())[1]);
+			cudaStreamSynchronize(((cudaStream_t *)axion->Streams())[0]);
+			cudaStreamSynchronize(((cudaStream_t *)axion->Streams())[1]);
+			updateMThetaGravityGpu(axion->mGpu(), axion->vGpu(),
+				axion->gravGpu(), axion->gravPGpu(), ppar, dz, d1,
+				uS, ext, precision, ((cudaStream_t *)axion->Streams())[2]);
+			*z += dz*d1;
+			axion->updateR();
+			cudaStreamSynchronize(((cudaStream_t *)axion->Streams())[2]);
+		}
+
+		if (lastStage == PROP_LAST) {
+			loadparms(&ppar, axion);
+			const double c0 = c[nStages];
+			kick(2*uS, uV, c0, ((cudaStream_t *)axion->Streams())[2]);
+			axion->exchangeGhosts(FIELD_M);
+			axion->exchangeGravityGhosts(false);
+			kick(uS, 2*uS, c0, ((cudaStream_t *)axion->Streams())[0]);
+			kick(uV, ext, c0, ((cudaStream_t *)axion->Streams())[1]);
+			cudaDeviceSynchronize();
+		}
+#else
+		LogError("Error: gpu support not built");
+		exit(1);
+#endif
+	}
+#endif
+
 
 	// Generic saxion lowmem propagator
 
@@ -572,6 +730,91 @@
 	#endif
 	}
 
+#ifdef USE_GRAV
+	// WKB paxion in an externally evolved Newtonian potential (GPU).
+	template<const int nStages, const PropStage lastStage, VqcdType VQcd>
+	void PropClass<nStages, lastStage, VQcd>::pGravRunGpu(const double dz) {
+#ifdef USE_GPU
+		PropParms ppar;
+		loadparms(&ppar,axion);
+		const size_t BO=ppar.Ng*S, begin=BO, end=V+BO;
+		double *z=axion->zV();
+		auto stream0=((cudaStream_t *)axion->Streams())[0];
+		auto stream2=((cudaStream_t *)axion->Streams())[2];
+
+		/* The nonlinear axion phase and m_a R Phi commute pointwise.  Applying
+		 * each for a half step gives the same Strang endpoint structure as the
+		 * ordinary paxion propagator. */
+		ppar.sign=1;
+		propagatePaxGPU<KIDI_POT>(axion->mGpu(),axion->vGpu(),ppar,0.5*dz,
+			begin,end,precision,xBlock,yBlock,zBlock,stream0);
+		rotatePaxionGravityGpu(axion->mGpu(),axion->vGpu(),axion->gravGpu(),
+			ppar,0.5*dz,begin,end,precision,xBlock,yBlock,zBlock,stream0);
+		cudaDeviceSynchronize();
+
+		#pragma unroll
+		for (int s=0;s<nStages;++s) {
+			const double c1=c[s], d1=d[s];
+			loadparms(&ppar,axion);
+
+			axion->exchangeGravityGhosts(false);
+			updatePaxionGravityMomentumGpu(axion->gravGpu(),axion->gravPGpu(),
+				ppar,dz,c1,begin,end,precision,xBlock,yBlock,zBlock,stream2);
+
+			ppar.sign=1;
+			propagatePaxGPU<KIDI_LAP>(axion->mGpu(),axion->vGpu(),ppar,dz*c1,
+				2*BO,V,precision,xBlock,yBlock,zBlock,stream2);
+			axion->exchangeGhosts(FIELD_M);
+			propagatePaxGPU<KIDI_LAP>(axion->mGpu(),axion->vGpu(),ppar,dz*c1,
+				BO,2*BO,precision,xBlock,yBlock,zBlock,stream0);
+			propagatePaxGPU<KIDI_LAP>(axion->mGpu(),axion->vGpu(),ppar,dz*c1,
+				V,end,precision,xBlock,yBlock,zBlock,
+				((cudaStream_t *)axion->Streams())[1]);
+			cudaDeviceSynchronize();
+
+			loadparms(&ppar,axion);
+			ppar.sign=-1;
+			propagatePaxGPU<KIDI_LAP>(axion->vGpu(),axion->mGpu(),ppar,dz*d1,
+				2*BO,V,precision,xBlock,yBlock,zBlock,stream2);
+			axion->exchangeGhosts(FIELD_V);
+			propagatePaxGPU<KIDI_LAP>(axion->vGpu(),axion->mGpu(),ppar,dz*d1,
+				BO,2*BO,precision,xBlock,yBlock,zBlock,stream0);
+			propagatePaxGPU<KIDI_LAP>(axion->vGpu(),axion->mGpu(),ppar,dz*d1,
+				V,end,precision,xBlock,yBlock,zBlock,
+				((cudaStream_t *)axion->Streams())[1]);
+			updatePaxionGravityFieldGpu(axion->gravGpu(),axion->gravPGpu(),ppar,
+				dz,d1,begin,end,precision,xBlock,yBlock,zBlock,stream2);
+			cudaDeviceSynchronize();
+			*z += dz*d1;
+			axion->updateR();
+		}
+
+		if (lastStage == PROP_LAST) {
+			loadparms(&ppar,axion);
+			const double c0=c[nStages];
+			axion->exchangeGravityGhosts(false);
+			updatePaxionGravityMomentumGpu(axion->gravGpu(),axion->gravPGpu(),
+				ppar,dz,c0,begin,end,precision,xBlock,yBlock,zBlock,stream2);
+			ppar.sign=1;
+			propagatePaxGPU<KIDI_LAP>(axion->mGpu(),axion->vGpu(),ppar,dz*c0,
+				begin,end,precision,xBlock,yBlock,zBlock,stream0);
+			cudaDeviceSynchronize();
+		}
+
+		loadparms(&ppar,axion);
+		ppar.sign=1;
+		rotatePaxionGravityGpu(axion->mGpu(),axion->vGpu(),axion->gravGpu(),
+			ppar,0.5*dz,begin,end,precision,xBlock,yBlock,zBlock,stream0);
+		propagatePaxGPU<KIDI_POT>(axion->mGpu(),axion->vGpu(),ppar,0.5*dz,
+			begin,end,precision,xBlock,yBlock,zBlock,stream0);
+		cudaDeviceSynchronize();
+#else
+		LogError("Error: gpu support not built");
+		exit(1);
+#endif
+	}
+#endif
+
 
 	/*		CPU PROPAGATORS			*/
 
@@ -647,6 +890,101 @@
 		}
 
 	}
+
+#ifdef USE_GRAV
+	// Coupled conformal axion and Newtonian-potential CPU propagator
+	template<const int nStages, const PropStage lastStage, VqcdType VQcd>
+	void PropClass<nStages, lastStage, VQcd>::tGravRunCpu(const double dz) {
+		double *z = axion->zV();
+		double *cD = d;
+		const bool wMod = axion->Field() == FIELD_AXION_MOD;
+		PropParms ppar;
+		loadparms(&ppar, axion);
+		const size_t BO = ppar.Ng*S;
+
+		auto kick = [&](const void *m, const double coefficient,
+		                const size_t begin, const size_t end) {
+			if (!axion->Conformal() && wMod)
+				updateVThetaAngularGravityXeon<true,VQcd>(
+					m, axion->vCpu(), axion->gravCpu(), axion->gravPCpu(),
+					ppar, dz, coefficient, begin, end, precision, axion->ThetaShift());
+			else if (!axion->Conformal())
+				updateVThetaAngularGravityXeon<false,VQcd>(
+					m, axion->vCpu(), axion->gravCpu(), axion->gravPCpu(),
+					ppar, dz, coefficient, begin, end, precision, axion->ThetaShift());
+			else if (wMod)
+				updateVThetaGravityXeon<true,VQcd>(
+					m, axion->vCpu(), axion->gravCpu(), axion->gravPCpu(),
+					ppar, dz, coefficient, begin, end, precision);
+			else
+				updateVThetaGravityXeon<false,VQcd>(
+					m, axion->vCpu(), axion->gravCpu(), axion->gravPCpu(),
+					ppar, dz, coefficient, begin, end, precision);
+		};
+
+		auto drift = [&](const void *m, void *mOut, const double coefficient) {
+			if (!axion->Conformal() && wMod)
+				updateMThetaAngularGravityXeon<true>(
+					m, axion->vCpu(), mOut, axion->gravCpu(), axion->gravPCpu(),
+					ppar, dz, coefficient, BO, V+BO, precision);
+			else if (!axion->Conformal())
+				updateMThetaAngularGravityXeon<false>(
+					m, axion->vCpu(), mOut, axion->gravCpu(), axion->gravPCpu(),
+					ppar, dz, coefficient, BO, V+BO, precision);
+			else if (wMod)
+				updateMThetaGravityXeon<true>(
+					m, axion->vCpu(), mOut, axion->gravCpu(), axion->gravPCpu(),
+					ppar, dz, coefficient, BO, V+BO, precision);
+			else
+				updateMThetaGravityXeon<false>(
+					m, axion->vCpu(), mOut, axion->gravCpu(), axion->gravPCpu(),
+					ppar, dz, coefficient, BO, V+BO, precision);
+		};
+
+		auto kickWithGhosts = [&](const FieldIndex fieldIndex, const void *m,
+		                          const double coefficient) {
+			axion->sendGhosts(fieldIndex, COMM_SDRV);
+			axion->exchangeGravityGhosts(false);
+			kick(m, coefficient, 2*BO, V);
+			axion->sendGhosts(fieldIndex, COMM_WAIT);
+			kick(m, coefficient, BO, 2*BO);
+			if (V > BO)
+				kick(m, coefficient, V, V+BO);
+		};
+
+		if (lastStage == PROP_FIRST) {
+			const double d0 = d[0];
+			drift(axion->mCpu(), axion->mCpu(), d0);
+			*z += dz*d0;
+			axion->updateR();
+			cD = &(d[1]);
+		}
+
+		#pragma unroll
+		for (int s = 0; s < nStages; s += 2) {
+			loadparms(&ppar, axion);
+			const double c1 = c[s];
+			const double d1 = cD[s];
+			kickWithGhosts(FIELD_M, axion->mCpu(), c1);
+			drift(axion->mCpu(), axion->m2Cpu(), d1);
+			*z += dz*d1;
+			axion->updateR();
+
+			loadparms(&ppar, axion);
+			const double c2 = c[s+1];
+			const double d2 = cD[s+1];
+			kickWithGhosts(FIELD_M2, axion->m2Cpu(), c2);
+			drift(axion->m2Cpu(), axion->mCpu(), d2);
+			*z += dz*d2;
+			axion->updateR();
+		}
+
+		if (lastStage == PROP_LAST) {
+			loadparms(&ppar, axion);
+			kickWithGhosts(FIELD_M, axion->mCpu(), c[nStages]);
+		}
+	}
+#endif
 
 	// Generic axion spectral propagator
 
@@ -1213,15 +1551,105 @@ LogMsg(VERB_PARANOID,"[GSPlowmem] ");
 
 	}
 
+#ifdef USE_GRAV
+	// WKB paxion in an externally evolved Newtonian potential (CPU).
+	template<const int nStages, const PropStage lastStage, VqcdType VQcd>
+	void PropClass<nStages, lastStage, VQcd>::pGravRunCpu(const double dz) {
+		PropParms ppar;
+		loadparms(&ppar,axion);
+		const size_t BO=ppar.Ng*S, begin=BO, end=V+BO;
+		void *unused=nullptr;
+
+		ppar.sign=1;
+		propagatePaxKernelXeon<KIDI_POT>(axion->mCpu(),axion->vCpu(),unused,
+			ppar,0.5*dz,begin,end,precision,xBlock,yBlock,zBlock);
+		rotatePaxionGravityXeon(axion->mCpu(),axion->vCpu(),axion->gravCpu(),
+			ppar,0.5*dz,begin,end,precision);
+
+		#pragma unroll
+		for (int s=0;s<nStages;++s) {
+			const double c1=c[s], d1=d[s];
+			loadparms(&ppar,axion);
+			axion->exchangeGravityGhosts(false);
+			updatePaxionGravityMomentumXeon(axion->gravCpu(),axion->gravPCpu(),
+				ppar,dz,c1,begin,end,precision);
+
+			ppar.sign=1;
+			axion->sendGhosts2(FIELD_M,COMM_SDRV);
+			propagatePaxKernelXeon<KIDI_LAP>(axion->mCpu(),axion->vCpu(),unused,
+				ppar,dz*c1,2*BO,V,precision,xBlock,yBlock,zBlock);
+			axion->sendGhosts2(FIELD_M,COMM_WAIT);
+			propagatePaxKernelXeon<KIDI_LAP>(axion->mCpu(),axion->vCpu(),unused,
+				ppar,dz*c1,BO,2*BO,precision,xBlock,yBlock,zBlock);
+			propagatePaxKernelXeon<KIDI_LAP>(axion->mCpu(),axion->vCpu(),unused,
+				ppar,dz*c1,V,end,precision,xBlock,yBlock,zBlock);
+
+			loadparms(&ppar,axion);
+			ppar.sign=-1;
+			axion->sendGhosts2(FIELD_V,COMM_SDRV);
+			propagatePaxKernelXeon<KIDI_LAP>(axion->vCpu(),axion->mCpu(),unused,
+				ppar,dz*d1,2*BO,V,precision,xBlock,yBlock,zBlock);
+			axion->sendGhosts2(FIELD_V,COMM_WAIT);
+			propagatePaxKernelXeon<KIDI_LAP>(axion->vCpu(),axion->mCpu(),unused,
+				ppar,dz*d1,BO,2*BO,precision,xBlock,yBlock,zBlock);
+			propagatePaxKernelXeon<KIDI_LAP>(axion->vCpu(),axion->mCpu(),unused,
+				ppar,dz*d1,V,end,precision,xBlock,yBlock,zBlock);
+			updatePaxionGravityFieldXeon(axion->gravCpu(),axion->gravPCpu(),
+				dz,d1,begin,end,precision);
+			*axion->zV() += dz*d1;
+			axion->updateR();
+		}
+
+		if (lastStage == PROP_LAST) {
+			loadparms(&ppar,axion);
+			const double c0=c[nStages];
+			axion->exchangeGravityGhosts(false);
+			updatePaxionGravityMomentumXeon(axion->gravCpu(),axion->gravPCpu(),
+				ppar,dz,c0,begin,end,precision);
+			ppar.sign=1;
+			axion->sendGhosts2(FIELD_M,COMM_SDRV);
+			propagatePaxKernelXeon<KIDI_LAP>(axion->mCpu(),axion->vCpu(),unused,
+				ppar,dz*c0,2*BO,V,precision,xBlock,yBlock,zBlock);
+			axion->sendGhosts2(FIELD_M,COMM_WAIT);
+			propagatePaxKernelXeon<KIDI_LAP>(axion->mCpu(),axion->vCpu(),unused,
+				ppar,dz*c0,BO,2*BO,precision,xBlock,yBlock,zBlock);
+			propagatePaxKernelXeon<KIDI_LAP>(axion->mCpu(),axion->vCpu(),unused,
+				ppar,dz*c0,V,end,precision,xBlock,yBlock,zBlock);
+		}
+
+		loadparms(&ppar,axion);
+		ppar.sign=1;
+		rotatePaxionGravityXeon(axion->mCpu(),axion->vCpu(),axion->gravCpu(),
+			ppar,0.5*dz,begin,end,precision);
+		propagatePaxKernelXeon<KIDI_POT>(axion->mCpu(),axion->vCpu(),unused,
+			ppar,0.5*dz,begin,end,precision,xBlock,yBlock,zBlock);
+	}
+#endif
+
 
 /* Theta linear mode propagator CPU */
+
+template<const int nStages, const PropStage lastStage, VqcdType VQcd>
+void PropClass<nStages, lastStage, VQcd>::pModeRunCpu(const double dz) {
+	propagatePaxionModesCpu(axion,dz);
+	*axion->zV() += dz;
+	axion->updateR();
+}
+
+#ifdef USE_GPU
+template<const int nStages, const PropStage lastStage, VqcdType VQcd>
+void PropClass<nStages, lastStage, VQcd>::pModeRunGpu(const double dz) {
+	propagatePaxionModesGpu(axion,dz);
+	*axion->zV() += dz;
+	axion->updateR();
+}
+#endif
 
 template<const int nStages, const PropStage lastStage, VqcdType VQcd>
 void	PropClass<nStages, lastStage, VQcd>::tModeRunCpu	(const double dz) {
 	double *z  = axion->zV();
 	double *cD = d;
-	// Hard-coded for now; set false to recover the legacy psi0 evolution.
-	constexpr bool useEpsilonZeroMode = true;
+	const bool useEpsilonZeroMode = axion->EpsilonZeroMode();
 
 	PropParms ppar;
 
@@ -1244,9 +1672,10 @@ void	PropClass<nStages, lastStage, VQcd>::tModeRunCpu	(const double dz) {
 			const double theta0 = std::acos(-1.0) - *axion->epsilonV();
 			const double theta0p = -*axion->epsilonPV();
 			const double R = *axion->RV();
-			const double H = axion->BckGnd()->Rp(*z);
+			const double conformalHubble = axion->BckGnd()->Rp(*z);
 			static_cast<double*>(axion->m2_aCpu())[0] = R*theta0;
-			static_cast<double*>(axion->v_aCpu())[0] = R*(theta0p + H*theta0);
+			static_cast<double*>(axion->v_aCpu())[0] =
+				R*(theta0p + conformalHubble*theta0);
 		}
 
 		loadparms(&ppar, axion);
@@ -1262,12 +1691,59 @@ void	PropClass<nStages, lastStage, VQcd>::tModeRunCpu	(const double dz) {
 			const double theta0 = std::acos(-1.0) - *axion->epsilonV();
 			const double theta0p = -*axion->epsilonPV();
 			const double R = *axion->RV();
-			const double H = axion->BckGnd()->Rp(*z);
+			const double conformalHubble = axion->BckGnd()->Rp(*z);
 			static_cast<double*>(axion->m_aCpu())[0] = R*theta0;
-			static_cast<double*>(axion->v_aCpu())[0] = R*(theta0p + H*theta0);
+			static_cast<double*>(axion->v_aCpu())[0] =
+				R*(theta0p + conformalHubble*theta0);
 		}
 	}
 }
+
+#ifdef USE_GPU
+template<const int nStages, const PropStage lastStage, VqcdType VQcd>
+void PropClass<nStages, lastStage, VQcd>::tModeRunGpu(const double dz) {
+	double *z = axion->zV();
+	const bool useEpsilonZeroMode = axion->EpsilonZeroMode();
+	PropParms ppar;
+
+	/* Match the CPU RKN splitting exactly; only the radial mode packets live
+	 * on the device.  epsilon0 is two host scalars and is synchronized into
+	 * the device zero-mode slot after each stage. */
+	#pragma unroll
+	for (int s = 0; s < nStages; s += 2) {
+		const double c1 = c[s], c2 = c[s+1];
+		const double d1 = d[s], d2 = d[s+1];
+
+		loadparms(&ppar,axion);
+		propagateThetaModesGpu(axion,axion->m_aGpu(),axion->m2_aGpu(),
+		                       ppar,dz,c1,d1);
+		*z += dz*d1;
+		axion->updateR();
+		if (useEpsilonZeroMode) {
+			const double theta0 = std::acos(-1.0)-*axion->epsilonV();
+			const double theta0p = -*axion->epsilonPV();
+			const double R = *axion->RV();
+			const double H = axion->BckGnd()->Rp(*z);
+			setThetaModeBackgroundGpu(axion->m2_aGpu(),axion->v_aGpu(),
+			                          R*theta0,R*(theta0p+H*theta0));
+		}
+
+		loadparms(&ppar,axion);
+		propagateThetaModesGpu(axion,axion->m2_aGpu(),axion->m_aGpu(),
+		                       ppar,dz,c2,d2);
+		*z += dz*d2;
+		axion->updateR();
+		if (useEpsilonZeroMode) {
+			const double theta0 = std::acos(-1.0)-*axion->epsilonV();
+			const double theta0p = -*axion->epsilonPV();
+			const double R = *axion->RV();
+			const double H = axion->BckGnd()->Rp(*z);
+			setThetaModeBackgroundGpu(axion->m_aGpu(),axion->v_aGpu(),
+			                          R*theta0,R*(theta0p+H*theta0));
+		}
+	}
+}
+#endif
 
 
 
@@ -1387,23 +1863,21 @@ void	PropClass<nStages, lastStage, VQcd>::tModeRunCpu	(const double dz) {
 		switch (spec)
 		{
 			case PROPC_BASE:
-				{
-					switch (axion->Field())
-						case FIELD_AXION:
-						case FIELD_AXION_MOD:
-							return	(1e-9 * ((double) (axion->Size()*axion->DataSize())) * (   (3. + lapla)    * ((double) nStages) + (lastStage ? (2. + lapla) : 0.)));
-						break;
-						default: 
-							return	(1e-9 * ((double) (axion->Size()*axion->DataSize())) * (   (3. + lapla)    * ((double) nStages) + (lastStage ? (2. + lapla) : 0.)));
-						break;
-				}
-			break;
+				/* All current real-space base propagators use this same traffic
+				 * estimate.  The old nested switch had no compound statement:
+				 * FIELD_PAXION therefore fell out of this non-void function and,
+				 * with optimisation enabled, reached the compiler's UD2 trap. */
+				return (1e-9 * ((double) (axion->Size()*axion->DataSize()))
+				        * ((3. + lapla) * ((double) nStages)
+				           + (lastStage ? (2. + lapla) : 0.)));
 
 			case PROPC_SPEC:
 			case PROPC_FSPEC:
 				return	(1e-9 * ((double) (axion->Size()*axion->DataSize())) * ((6. + 4.) * ((double) nStages) + (lastStage ? 6. + 3. : 0.) + 2.));
 			break;
 		}
+
+		return 0.;
 	}
 
 	void loadparms(PropParms *pipar, Scalar *axion)

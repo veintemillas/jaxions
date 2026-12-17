@@ -70,12 +70,12 @@ void	Energy::runGpu	()
 
 		case	FIELD_AXION:
 			setName		("Energy Axion");
-			energyThetaGpu(field->mGpu(), field->vGpu(), field->m2Gpu(), R, delta2, aMass2, uLx, uLz, uV, uS, field->Precision(), static_cast<double*>(eRes), ((cudaStream_t *)field->Streams())[0], map, false);
+			energyThetaGpu(field->mGpu(), field->vGpu(), field->m2Gpu(), R, delta2, aMass2, uLx, uLz, uV, uS, field->Precision(), static_cast<double*>(eRes), ((cudaStream_t *)field->Streams())[0], map, false, field->Conformal(), field->ThetaShift());
 			break;
 
 		case	FIELD_AXION_MOD:
 			setName		("Energy Axion (mod)");
-			energyThetaGpu(field->mGpu(), field->vGpu(), field->m2Gpu(), R, delta2, aMass2, uLx, uLz, uV, uS, field->Precision(), static_cast<double*>(eRes), ((cudaStream_t *)field->Streams())[0], map, true);
+			energyThetaGpu(field->mGpu(), field->vGpu(), field->m2Gpu(), R, delta2, aMass2, uLx, uLz, uV, uS, field->Precision(), static_cast<double*>(eRes), ((cudaStream_t *)field->Streams())[0], map, true, field->Conformal(), field->ThetaShift());
 			break;
 
 		// case	FIELD_NAXION:

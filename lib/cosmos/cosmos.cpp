@@ -1,5 +1,6 @@
 #include<cstdlib>
 #include<cstring>
+#include<cmath>
 
 #include "utils/utils.h"
 
@@ -109,7 +110,7 @@ LogOut("Fallback path: %s", fallbackPath);
   LogFlush();
   {
     std::vector<double>	letav;
-    for (int i; i < etav.size();i++)
+    for (size_t i = 0; i < etav.size(); ++i)
       letav.push_back(std::log10(etav[i]));
 
     double lfA = std::log10(fA);
@@ -145,13 +146,23 @@ LogOut("Fallback path: %s", fallbackPath);
 
   }
 
+  /* Keep the physical normalization used before rescaling the cosmology.
+   * Wavenumbers in the simulation are measured in k1 = R1 H1 units. */
+  constexpr double gevToInverseMpc = 1.563738306208835e38;
+  etaOne = eta1;
+  scaleFactorOne = R1;
+  hubbleOne = std::sqrt(chi1)/fA;
+  k1Mpc = scaleFactorOne*hubbleOne*gevToInverseMpc;
+  LogMsg(VERB_NORMAL,"[Cos] H1 = %.6e GeV, R1 = %.6e, k1 = %.6e Mpc^-1",
+         hubbleOne, scaleFactorOne, k1Mpc);
+
   /* Normalise R, chi,
     but not Rpp, because we have tabulated
     Rpp = eta^2 R''/R which does not depend on the units of c-time
     in ADM units we thus have R_ctct/R = Rpp/ct^2
     should we tabulate however the log, which extrapolates safely to 0? */
 
-  for (int i; i < etav.size();i++){
+  for (size_t i = 0; i < etav.size(); ++i){
     etav[i] /= eta1;
     Rv[i]   /= R1;
     chiv[i] /= chi1;
@@ -318,8 +329,15 @@ LogMsg(VERB_PARANOID,"[Cos:] dmA2dt %.2e ",dMass2);
 double  Cosmos::DlogMARDlogct (const double ct)
 {
   if (ueCosm){
-    double e = 1.e-6;
-    return (ct*std::sqrt(schi(ct+e))*R(ct+e)-std::sqrt(schi(ct-e))*R(ct-e))/(2.*e*std::sqrt(schi(ct))*R(ct));
+    const double e = 1.e-6;
+    const double mRPlus = std::sqrt(schi(ct+e))*R(ct+e);
+    const double mRMinus = std::sqrt(schi(ct-e))*R(ct-e);
+    const double mR = std::sqrt(schi(ct))*R(ct);
+
+    /* d log(m_a R)/d log(ct) = ct (m_a R)'/(m_a R).
+     * Keep ct outside the finite-difference numerator: multiplying only the
+     * forward sample produces an O((ct-1)/e) spurious contribution. */
+    return ct*(mRPlus-mRMinus)/(2.*e*mR);
   }
   else {
     /*(nqcd/2 + 1)*frw*/

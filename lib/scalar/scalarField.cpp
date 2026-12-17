@@ -2,6 +2,7 @@
 #include<cstring>
 #include<complex>
 #include<chrono>
+#include<algorithm>
 
 #include"enum-field.h"
 #include"fft/fftCuda.h"
@@ -95,6 +96,11 @@ const std::complex<float> If(0.,1.);
 	}
 
 	bckgnd = cm;
+#ifdef USE_GRAV
+	gravityEnabled = true;
+#else
+	gravityEnabled = false;
+#endif
 
 	size_t nData;
 
@@ -340,6 +346,22 @@ const std::complex<float> If(0.,1.);
 
 	statusM2 = M2_DIRTY;
 
+	if (gravityEnabled)
+	{
+		const size_t gravityBytes = Nxyz_g*precision;
+		LogMsg(VERB_NORMAL, "[sca] allocating grav and grav_p (2 x %.3e GB)", gravityBytes/1.e9);
+		alignAlloc((void **) &grav,   mAlign, gravityBytes);
+		alignAlloc((void **) &grav_p, mAlign, gravityBytes);
+		if (grav == nullptr || grav_p == nullptr)
+		{
+			LogError("Error: couldn't allocate %lu bytes per gravity field on host", gravityBytes);
+			exit(1);
+		}
+		memset(grav,   0, gravityBytes);
+		memset(grav_p, 0, gravityBytes);
+		totalCPU += 2*gravityBytes;
+	}
+
 	if (m == nullptr)
 	{
 		LogError ("Error: couldn't allocate %lu bytes on host for the m field", mBytes);
@@ -442,6 +464,45 @@ const std::complex<float> If(0.,1.);
 				exit(1);
 			}
 			totalGPU += mBytes;
+		}
+
+		if (gravityEnabled)
+		{
+			const size_t gravityBytes = Nxyz_g*precision;
+			LogMsg(VERB_NORMAL, "[sca] GPU allocating grav and grav_p (2 x %.2e Gbytes)",
+			       gravityBytes/1.e9);
+			if (cudaMalloc(&grav_d, gravityBytes) != cudaSuccess ||
+			    cudaMalloc(&grav_p_d, gravityBytes) != cudaSuccess)
+			{
+				LogError("Error: couldn't allocate gravity fields on the GPU");
+				exit(1);
+			}
+			cudaMemset(grav_d, 0, gravityBytes);
+			cudaMemset(grav_p_d, 0, gravityBytes);
+			totalGPU += 2*gravityBytes;
+		}
+
+		/* The stencil is immutable during propagation.  Keep one copy owned by
+		 * the Scalar instead of allocating and copying it in every GPU kick. */
+		const size_t coefficientBytes = lap*precision;
+		if (coefficientBytes != 0)
+		{
+			if (cudaMalloc(&co_d, coefficientBytes) != cudaSuccess)
+			{
+				LogError("Error: couldn't allocate %lu bytes for GPU Laplacian coefficients",
+				         coefficientBytes);
+				exit(1);
+			}
+			if (precision == FIELD_DOUBLE)
+				cudaMemcpy(co_d, co.data(), coefficientBytes, cudaMemcpyHostToDevice);
+			else
+			{
+				std::vector<float> coefficients(lap);
+				std::transform(co.begin(), co.end(), coefficients.begin(),
+				               [](double value) { return static_cast<float>(value); });
+				cudaMemcpy(co_d, coefficients.data(), coefficientBytes, cudaMemcpyHostToDevice);
+			}
+			totalGPU += coefficientBytes;
 		}
 
 		if ((sStreams = malloc(sizeof(cudaStream_t)*3)) == NULL)
@@ -574,6 +635,12 @@ const std::complex<float> If(0.,1.);
 		trackFree(m2);
 //printf("%d 3\n",commRank());fflush(stdout);commSync();
 
+	if (grav != nullptr)
+		trackFree(grav);
+
+	if (grav_p != nullptr)
+		trackFree(grav_p);
+
 
 	if (str != nullptr)
 		trackFree(str);
@@ -608,6 +675,12 @@ if (k2_a != nullptr)
 			LogError ("Error: gpu support not built");
 			exit   (1);
 		#else
+			if (m_a_d != nullptr) cudaFree(m_a_d);
+			if (v_a_d != nullptr) cudaFree(v_a_d);
+			if (m2_a_d != nullptr) cudaFree(m2_a_d);
+			if (k_a_d != nullptr) cudaFree(k_a_d);
+			if (k2_a_d != nullptr) cudaFree(k2_a_d);
+			if (g_a_d != nullptr) cudaFree(g_a_d);
 			if (m_d != nullptr)
 				cudaFree(m_d);
 
@@ -620,6 +693,15 @@ if (k2_a != nullptr)
 
 			if (m2_d != nullptr)
 				cudaFree(m2_d);
+
+			if (grav_d != nullptr)
+				cudaFree(grav_d);
+
+			if (grav_p_d != nullptr)
+				cudaFree(grav_p_d);
+
+			if (co_d != nullptr)
+				cudaFree(co_d);
 //printf("%d 8\n",commRank());fflush(stdout);commSync();
 
 			cudaStreamDestroy(((cudaStream_t *)sStreams)[2]);
@@ -664,6 +746,10 @@ void	Scalar::transferDev(FieldIndex fIdx)	// Transfers only the internal volume
 
 			if ((fIdx & FIELD_M2) && (!lowmem))
 				cudaMemcpy((((char *) m2_d) + Gc), (((char *) m2) + Gc),  Tc, cudaMemcpyHostToDevice);
+
+			/* Transfers are infrequent synchronization points.  Report a failed
+			 * copy here instead of attributing it to a later kernel or measurement. */
+			CudaCheckError();
 		#endif
 	}
 }
@@ -694,6 +780,36 @@ void	Scalar::transferCpu(FieldIndex fIdx)	// Copies all the array to the CPU
 			CudaCheckError();
 		#endif
 	}
+}
+
+void Scalar::transferGravityDev()
+{
+	if (!gravityEnabled || device != DEV_GPU)
+		return;
+#ifndef USE_GPU
+	LogError("Error: gpu support not built");
+	exit(1);
+#else
+	const size_t gravityBytes = Nxyz_g*precision;
+	cudaMemcpy(grav_d, grav, gravityBytes, cudaMemcpyHostToDevice);
+	cudaMemcpy(grav_p_d, grav_p, gravityBytes, cudaMemcpyHostToDevice);
+	CudaCheckError();
+#endif
+}
+
+void Scalar::transferGravityCpu()
+{
+	if (!gravityEnabled || device != DEV_GPU)
+		return;
+#ifndef USE_GPU
+	LogError("Error: gpu support not built");
+	exit(1);
+#else
+	const size_t gravityBytes = Nxyz_g*precision;
+	cudaMemcpy(grav, grav_d, gravityBytes, cudaMemcpyDeviceToHost);
+	cudaMemcpy(grav_p, grav_p_d, gravityBytes, cudaMemcpyDeviceToHost);
+	CudaCheckError();
+#endif
 }
 
 void	Scalar::recallGhosts(FieldIndex fIdx)		// Copy to the Cpu the slices of the Gpu that are to be exchanged
@@ -958,6 +1074,59 @@ void	Scalar::sendGhosts2(FieldIndex fIdx, CommOperation opComm, int ng)
 	#endif
 	#endif
 	}
+}
+
+void Scalar::exchangeGravityGhosts(bool momentum)
+{
+	if (!gravityEnabled)
+	{
+		LogError("Error: gravity ghost exchange requested without gravity fields");
+		return;
+	}
+
+	const size_t ghostBytes = Ng*Nxy*precision;
+	void *field = momentum ? grav_p : grav;
+
+#ifdef USE_GPU
+	void *deviceField = momentum ? grav_p_d : grav_d;
+	if (device == DEV_GPU)
+	{
+		const size_t physicalBytes = Nxyz*precision;
+		cudaMemcpyAsync(static_cast<char *>(field) + ghostBytes,
+		                static_cast<char *>(deviceField) + ghostBytes,
+		                ghostBytes, cudaMemcpyDeviceToHost,
+		                ((cudaStream_t *)sStreams)[0]);
+		cudaMemcpyAsync(static_cast<char *>(field) + physicalBytes,
+		                static_cast<char *>(deviceField) + physicalBytes,
+		                ghostBytes, cudaMemcpyDeviceToHost,
+		                ((cudaStream_t *)sStreams)[1]);
+		cudaStreamSynchronize(((cudaStream_t *)sStreams)[0]);
+		cudaStreamSynchronize(((cudaStream_t *)sStreams)[1]);
+	}
+#endif
+	void *start = static_cast<void *>(static_cast<char *>(field) + ghostBytes);
+	void *backGhost = static_cast<void *>(static_cast<char *>(start) + precision*Nxyz);
+	void *frontSend = static_cast<void *>(static_cast<char *>(start) + precision*Nxyz - ghostBytes);
+
+	sendGeneral(COMM_SDRV, ghostBytes, MPI_BYTE,
+	            start, backGhost, frontSend, field);
+	sendGeneral(COMM_WAIT, ghostBytes, MPI_BYTE,
+	            start, backGhost, frontSend, field);
+
+#ifdef USE_GPU
+	if (device == DEV_GPU)
+	{
+		const size_t lastGhostOffset = ghostBytes + Nxyz*precision;
+		cudaMemcpyAsync(deviceField, field, ghostBytes, cudaMemcpyHostToDevice,
+		                ((cudaStream_t *)sStreams)[0]);
+		cudaMemcpyAsync(static_cast<char *>(deviceField) + lastGhostOffset,
+		                static_cast<char *>(field) + lastGhostOffset,
+		                ghostBytes, cudaMemcpyHostToDevice,
+		                ((cudaStream_t *)sStreams)[1]);
+		cudaStreamSynchronize(((cudaStream_t *)sStreams)[0]);
+		cudaStreamSynchronize(((cudaStream_t *)sStreams)[1]);
+	}
+#endif
 }
 
 void	Scalar::sendGhosts(FieldIndex fIdx, CommOperation opComm)
@@ -1340,11 +1509,11 @@ void	Scalar::setModes ()
 {
 	// nmodes must be a multiple of mAlign
 	LogMsg(VERB_NORMAL,"[Setting Modes for linear evolution]");
-	LogMsg(VERB_NORMAL,"[SML] nmodes requested %d, mAlign %d, double %d, control %d",nmodes,mAlign,sizeof(double),(nmodes*sizeof(double))%mAlign);
+	LogMsg(VERB_NORMAL,"[SML] modes requested %zu, alignment %zu", nmodes, mAlign);
 	if ( (nmodes*sizeof(double))%mAlign > 0 ){
-			LogMsg(VERB_NORMAL,"[SML] nmodes requested %d not multiple of Align %d. we round up",nmodes,mAlign);
+			LogMsg(VERB_NORMAL,"[SML] local mode count %zu is not aligned to %zu bytes; rounding up",nmodes,mAlign);
 			nmodes = (((nmodes*sizeof(double))/mAlign)+1)*mAlign/sizeof(double);
-			LogMsg(VERB_NORMAL,"[SML] nmodes %d",nmodes);
+			LogMsg(VERB_NORMAL,"[SML] local modes %zu",nmodes);
 	}
 	LogMsg(VERB_NORMAL, "[SML] allocating Mode data");
 	alignAlloc ((void**) &m_a,   mAlign, nmodes*sizeof(double));
@@ -1353,7 +1522,61 @@ void	Scalar::setModes ()
 	alignAlloc ((void**) &g_a,   mAlign, nmodes*sizeof(double));
 	alignAlloc ((void**) &k_a,   mAlign, nmodes*sizeof(double));
 	alignAlloc ((void**) &k2_a,  mAlign, nmodes*sizeof(double));
+#ifdef USE_GPU
+	if (device == DEV_GPU)
+	{
+		checkCudaErrors(cudaMalloc(&m_a_d,  nmodes*sizeof(double)));
+		checkCudaErrors(cudaMalloc(&v_a_d,  nmodes*sizeof(double)));
+		checkCudaErrors(cudaMalloc(&m2_a_d, nmodes*sizeof(double)));
+		checkCudaErrors(cudaMalloc(&k_a_d,  nmodes*sizeof(double)));
+		checkCudaErrors(cudaMalloc(&k2_a_d, nmodes*sizeof(double)));
+		checkCudaErrors(cudaMalloc(&g_a_d,  nmodes*sizeof(double)));
+	}
+#endif
 	LogMsg(VERB_NORMAL,"[SML Modes for linear evolution] good!");
+}
+
+void Scalar::transferModesDev()
+{
+#ifndef USE_GPU
+	if (device == DEV_GPU) LogError("Mode GPU transfer requested without GPU support");
+#else
+	if (device != DEV_GPU || nmodes == 0) return;
+	const size_t bytes = nmodes*sizeof(double);
+
+	/* Linear modes are normally prepared before the Scalar is moved to the
+	 * requested device.  Allocate their device mirrors lazily in that case. */
+	if (m_a_d  == nullptr) checkCudaErrors(cudaMalloc(&m_a_d,  bytes));
+	if (v_a_d  == nullptr) checkCudaErrors(cudaMalloc(&v_a_d,  bytes));
+	if (m2_a_d == nullptr) checkCudaErrors(cudaMalloc(&m2_a_d, bytes));
+	if (k_a_d  == nullptr) checkCudaErrors(cudaMalloc(&k_a_d,  bytes));
+	if (k2_a_d == nullptr) checkCudaErrors(cudaMalloc(&k2_a_d, bytes));
+	if (g_a_d  == nullptr) checkCudaErrors(cudaMalloc(&g_a_d,  bytes));
+
+	checkCudaErrors(cudaMemcpy(m_a_d,  m_a,  bytes, cudaMemcpyHostToDevice));
+	checkCudaErrors(cudaMemcpy(v_a_d,  v_a,  bytes, cudaMemcpyHostToDevice));
+	checkCudaErrors(cudaMemcpy(m2_a_d, m2_a, bytes, cudaMemcpyHostToDevice));
+	checkCudaErrors(cudaMemcpy(k_a_d,  k_a,  bytes, cudaMemcpyHostToDevice));
+	checkCudaErrors(cudaMemcpy(k2_a_d, k2_a, bytes, cudaMemcpyHostToDevice));
+	checkCudaErrors(cudaMemcpy(g_a_d,  g_a,  bytes, cudaMemcpyHostToDevice));
+#endif
+}
+
+void Scalar::transferModesCpu()
+{
+#ifndef USE_GPU
+	if (device == DEV_GPU) LogError("Mode GPU transfer requested without GPU support");
+#else
+	if (device != DEV_GPU || nmodes == 0) return;
+	const size_t bytes = nmodes*sizeof(double);
+	if (m_a_d == nullptr || v_a_d == nullptr || m2_a_d == nullptr) {
+		LogError("Mode GPU download requested before allocating mode storage");
+		exit(1);
+	}
+	checkCudaErrors(cudaMemcpy(m_a, m_a_d, bytes, cudaMemcpyDeviceToHost));
+	checkCudaErrors(cudaMemcpy(v_a, v_a_d, bytes, cudaMemcpyDeviceToHost));
+	checkCudaErrors(cudaMemcpy(m2_a, m2_a_d, bytes, cudaMemcpyDeviceToHost));
+#endif
 }
 
 
@@ -1569,7 +1792,10 @@ double	Scalar::dzSize	   (double zNow) {
 			else
 				{
 				dct = wDz/std::sqrt(mAx2*(RNow*RNow) + 12.*(oodl*oodl));
-				dct = min(dct,wDz/static_cast<double*>(k_a)[nmodes-1]);
+				const double maximumK = nmodes == 0
+				                      ? 0.0 : static_cast<double*>(k_a)[nmodes-1];
+				if (maximumK > 0.0)
+					dct = min(dct,wDz/maximumK);
 				}
 		break;
 
@@ -1752,8 +1978,68 @@ double	Scalar::dct_Adaptive	   () {
 		case FIELD_WKB:
 
 		{	
-			// axion potential is weaker than linear
-			double MADX = kmax*kmax + AxionMassSq();
+			if (PaxionMode())
+			{
+				/* Linear paxion modes retain the acoustic metric source.  Resolve
+				 * both the full Bogoliubov operator and k/sqrt(3) forcing frequency.
+				 * Use the stored radial grid: its last mode can lie above the generic
+				 * lattice estimate used by the 3-D propagators. */
+				const double modeKmax = NModes() > 0
+				    ? std::abs(static_cast<const double *>(k_Cpu())[NModes()-1])
+				    : kmax;
+				const double mass = AxionMass();
+				const double omega = mass*R;
+				const double kinetic = omega > 0.0
+				    ? modeKmax*modeKmax/(2.0*omega) : modeKmax;
+					/* The k/sqrt(3) clock belongs to the analytical radiation-era
+					 * metric source.  Without that RHS, only the paxion operator
+					 * constrains the step. */
+					const double acoustic = (bckgnd->ICData().lme_no_rhs
+					                      || bckgnd->ICData().paxion_no_rhs)
+					    ? 0.0 : modeKmax/std::sqrt(3.0);
+
+				/* Match selfCoefficients() in propPaxionMode.cpp.  The old beta/R^2
+				 * estimate is a source coefficient, not the homogeneous-mode
+				 * self-interaction frequency, and allowed explicit RK4 to become
+				 * unstable shortly after the WKB handoff. */
+				const double u0re = static_cast<const double *>(m_aCpu())[0];
+				const double u0im = static_cast<const double *>(v_aCpu())[0];
+				const double number = u0re*u0re + u0im*u0im;
+				double A = 0.0;
+				double bMagnitude = 0.0;
+				if (omega > 0.0 && number > 0.0)
+				{
+					const double x2 = number/(2.0*mass*R*R*R);
+					const double x = std::sqrt(x2);
+					double h, xhp;
+					if (x < 1.e-4)
+					{
+						const double x4 = x2*x2;
+						h = -0.5*x2 + x4/12.0;
+						xhp = -x2 + x4/3.0;
+					}
+					else
+					{
+						const double j1v = ::j1(2.0*x);
+						h = j1v/x - 1.0;
+						xhp = 2.0*(x*::j0(2.0*x) - j1v)/x;
+					}
+					const double g = 0.5*omega*h;
+					A = g + 0.25*omega*xhp;
+					bMagnitude = 0.25*omega*xhp;
+				}
+				const double modeFrequency = kinetic + std::abs(A)
+				                           + std::abs(bMagnitude);
+				dct_l = wDz/std::max({modeFrequency, acoustic, 1.e-30});
+				if (nonlinear)
+					nonlinear = false;
+				break;
+			}
+			/* For the conformal field Psi=R*theta, the potential force is
+			 * -m_a^2 R^3 sin(Psi/R).  Its largest linear curvature is
+			 * therefore m_a^2 R^2, not m_a^2.  Keep this consistent with
+			 * dzSize(), which uses the same physical frequency bound. */
+			double MADX = kmax*kmax + AxionMassSq()*R*R;
 			dct_l  = wDz/std::sqrt(MADX);
 			if (nonlinear)
 				nonlinear = false;
@@ -1770,6 +2056,13 @@ double	Scalar::dct_Adaptive	   () {
 			double m    = std::sqrt(kmax*kmax + mc2) + std::sqrt(mc2);
 			double MADX = kmax*kmax/m;
 			dct_l       = wDz/MADX;
+#ifdef USE_GRAV
+			/* Phi obeys Phi''+4 H Phi'-(1/3) lap Phi=0.  Its UV frequency
+			 * remains k/sqrt(3), even when the Schrödinger kinetic frequency
+			 * k^2/(2 m_a R) has become very small. */
+			if (GravityEnabled())
+				dct_l = std::min(dct_l, wDz*std::sqrt(3.0)/kmax);
+#endif
 
 			if (nonlinear)
 			{
@@ -2049,6 +2342,11 @@ void Scalar::loadParms(PropParms *pipar)
 		(*pipar).Tz     = this->TZ();
 		(*pipar).PC     = this->getCO();
 		(*pipar).PCp    = this->getCOp();
+#ifdef USE_GPU
+		(*pipar).PCd    = this->lapCoefficientsGpu();
+#else
+		(*pipar).PCd    = nullptr;
+#endif
 		(*pipar).ood2a  = 1./(this->Delta()*this->Delta());
 		(*pipar).gamma  = this->BckGnd()->Gamma();
 		(*pipar).frw    = this->BckGnd()->Frw();

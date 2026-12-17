@@ -56,7 +56,8 @@
 		size_t Ng, Ng_v;
 		size_t lap;
 
-		size_t nmodes;
+		/* Linear radial modes are replicated on every MPI rank. */
+		size_t nmodes = 0;
 
 		// conformal time
 		double	*z;
@@ -71,6 +72,16 @@
 
 		// CPU data
 		void *m   = nullptr, *v   = nullptr, *m2  = nullptr, *str = nullptr;
+		// Real-valued Newtonian potential Phi and conformal derivative Phi'.
+		// These buffers are independent of the scalar workspaces and always use
+		// one value per grid point, irrespective of the scalar representation.
+		void *grav = nullptr, *grav_p = nullptr;
+		bool gravityEnabled = false;
+		/* Representation of real axion fields.  The historical/default form is
+		 * conformal: m=Psi=R Theta and v=Psi'.  Otherwise m stores
+		 * Theta-thetaShift*pi and v stores Theta'. */
+		bool conformalField = true;
+		int thetaShift = 0;
 		//FAXION data
 		void *rho = nullptr, *vho = nullptr, *g   = nullptr;
 		//Aux data
@@ -78,9 +89,18 @@
 		void *k_a  = nullptr, *k2_a = nullptr, *g_a  = nullptr;
 		// Hilltop-safe homogeneous mode: epsilon0 = pi-theta0.
 		double epsilon0 = 0.0, epsilon0p = 0.0;
+		bool epsilonZeroMode = true;
+		bool paxionMode = false;
 
 #ifdef	USE_GPU
-		void	*m_d, *v_d, *m2_d;				// Gpu data
+		void	*m_d = nullptr, *v_d = nullptr, *m2_d = nullptr;	// Gpu data
+		void	*grav_d = nullptr, *grav_p_d = nullptr;
+		/* Dimensionless Laplacian stencil coefficients in field precision. */
+		void	*co_d = nullptr;
+		/* Compact double-precision radial-mode storage, independent of the
+		 * much larger three-dimensional fields. */
+		void	*m_a_d = nullptr, *v_a_d = nullptr, *m2_a_d = nullptr;
+		void	*k_a_d = nullptr, *k2_a_d = nullptr, *g_a_d = nullptr;
 
 		void	*sStreams;
 #endif
@@ -133,6 +153,23 @@
 		/* m2h plus a ghost, used when fSize=precision because in complex mode fSize=2precision and the grid does not fit in m2h */
 		void		*m2hStart    () { return static_cast<void *>(static_cast<char *>(m2) + (Nxyz_g)*precision + fSize*(Nxy)*Ng); }
 
+		/* Gravity field pointers (real precision, including Ng ghost slices). */
+		bool		GravityEnabled() const { return gravityEnabled; }
+		bool		Conformal() const { return conformalField; }
+		int		ThetaShift() const { return thetaShift; }
+		void		setConformal(const bool value) { conformalField = value; }
+		void		setThetaShift(const int value) { thetaShift = value; }
+		void		*gravCpu       () { return grav; }
+		const void	*gravCpu       () const { return grav; }
+		void		*gravStart     () { return static_cast<void *>(static_cast<char *>(grav) + precision*Nxy*Ng); }
+		void		*gravFrontGhost() { return grav; }
+		void		*gravBackGhost () { return static_cast<void *>(static_cast<char *>(grav) + precision*(Nxy*Ng+Nxyz)); }
+		void		*gravPCpu       () { return grav_p; }
+		const void	*gravPCpu       () const { return grav_p; }
+		void		*gravPStart     () { return static_cast<void *>(static_cast<char *>(grav_p) + precision*Nxy*Ng); }
+		void		*gravPFrontGhost() { return grav_p; }
+		void		*gravPBackGhost () { return static_cast<void *>(static_cast<char *>(grav_p) + precision*(Nxy*Ng+Nxyz)); }
+
 		/* Auxiliary++ field pointers for linear mode evolution no ghost*/
 
 		void		*m_aCpu()  { return m_a; }
@@ -151,8 +188,14 @@
 		const double	*epsilonV() const { return &epsilon0; }
 		double		*epsilonPV() { return &epsilon0p; }
 		const double	*epsilonPV() const { return &epsilon0p; }
-		size_t		NModes ()  { return nmodes; }
-		void	setNModes	(size_t niw) {nmodes = niw;} ;
+		bool		EpsilonZeroMode() const { return epsilonZeroMode; }
+		void		setEpsilonZeroMode(const bool value) { epsilonZeroMode = value; }
+		bool		PaxionMode() const { return paxionMode; }
+		void		setPaxionMode(const bool value) { paxionMode = value; }
+		size_t		NModes () const { return nmodes; }
+		void	setNModes	(size_t niw) { nmodes = niw; }
+		void	transferModesDev();
+		void	transferModesCpu();
 
 		/* Faxion rho, vho, gx, gy, gx*/
 		void		*rhoCpu       () { return                                         rho; }
@@ -191,6 +234,17 @@
 		const void	*vGpu() const { return v_d; }
 		void		*m2Gpu() { return m2_d; }
 		const void	*m2Gpu() const { return m2_d; }
+		void		*gravGpu() { return grav_d; }
+		const void	*gravGpu() const { return grav_d; }
+		void		*gravPGpu() { return grav_p_d; }
+		const void	*gravPGpu() const { return grav_p_d; }
+		const void	*lapCoefficientsGpu() const { return co_d; }
+		void		*m_aGpu() { return m_a_d; }
+		void		*v_aGpu() { return v_a_d; }
+		void		*m2_aGpu() { return m2_a_d; }
+		void		*k_Gpu() { return k_a_d; }
+		void		*k2_Gpu() { return k2_a_d; }
+		void		*g_aGpu() { return g_a_d; }
 #endif
 		bool		LowMem()    		  { return lowmem; }
 		bool            LowMemGPU()                  { return lowmemgpu; }
@@ -301,6 +355,8 @@
 
 		void	transferDev(FieldIndex fIdx);		// Move data to device (Gpu or Xeon)
 		void	transferCpu(FieldIndex fIdx);		// Move data to Cpu
+		void	transferGravityDev();
+		void	transferGravityCpu();
 
 		/* Function to exchange ghosts
 		sendGeneral allows exchange of two general slices
@@ -315,6 +371,7 @@
  		void	sendGhosts(FieldIndex fIdx, CommOperation cOp);	// Send the ghosts in the Cpu using MPI, use this to exchange ghosts with Cpus
 		void	exchangeGhosts(FieldIndex fIdx);	// Transfer ghosts from neighbouring ranks, use this to exchange ghosts with Gpus
 		void	exchangeGhostsM2AsComplex();	// Exchange folded complex data stored in a scalar field's m2 workspace
+		void	exchangeGravityGhosts(bool momentum = false);
 
 		void	sendGhosts3(CommOperation opComm);
 		void	exchangeStringGhost();

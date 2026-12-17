@@ -45,12 +45,13 @@
 using namespace std;
 using namespace AxionWKB;
 
-bool genSpecKineticMis(size_t N, double L,double theta1, double vtheta1,bool hom = false);
 void printIcData(const IcData &ic);
 double fluctuationTheta3D_radial(const double *amp, const std::vector<size_t> &mult,size_t N);
-double fluctuationTheta3D_interpolated(const double *amp, size_t nModes, size_t N);
+double fluctuationTheta3D_interpolated(const double *amp, size_t nModes, size_t N,
+                                      double modeScale);
 double spatialThetaSigma(Scalar *axion);
-std::vector<size_t> makeShellMultiplicity(size_t N, size_t kMax);
+std::vector<size_t> makeShellMultiplicity(size_t N, size_t kMax,
+                                          double modeScale);
 bool writeMultiplicity(const std::vector<size_t> &mult);
 bool readIC(const std::string &fname, double &theta1, double &vtheta1,
             double &epsilon1, double &vepsilon1);
@@ -62,6 +63,8 @@ size_t selectTrackedPoint(Scalar *axion, bool useRequestedPoint, size_t requeste
 size_t kiniUnfoldIndex(size_t idx, Scalar *axion);
 void printSpatialSample(FILE *file, Scalar *axion, size_t globalIndex,
                         double transitionDensity);
+double expectedPaxionNumber(Scalar *axion);
+double spatialPaxionNumber(Scalar *axion);
 int kiniRuntimeControl();
 
 int	main (int argc, char *argv[])
@@ -70,7 +73,10 @@ int	main (int argc, char *argv[])
      * Kinetic-misalignment evolution in two stages:
      *
      *  1. Evolve the isotropic Fourier modes with the linear mode propagator
-     *     until their fluctuations reach 10% of the homogeneous amplitude.
+     *     until a positive --ct3D, or until their fluctuations reach 10% of
+     *     the homogeneous amplitude by default.  Explicit --linmodevol keeps
+     *     the run linear through --zf.  A negative --ct3D remains a backwards-
+     *     compatible alias for that linear-only behavior.
      *  2. Transform those modes into a three-dimensional axion field and
      *     continue the nonlinear spatial evolution with RKN4.
      *
@@ -115,6 +121,73 @@ int	main (int argc, char *argv[])
                spatialWDz);
     }
 
+    /* kini always starts in radial linear modes.  An explicit --linmodevol
+     * now means "stay there until --zf" unless a positive --ct3D requests a
+     * handoff.  Negative --ct3D retains the same behavior as a compatibility
+     * alias for existing scripts. */
+    const bool linearOnly = ct3D < 0.0
+        || (myCosmos.ICData().linmodevol && ct3D == 0.0);
+
+    if (ct3D > 0.0)
+    {
+        if (ct3D < zInit)
+        {
+            LogError("--ct3D %.9e precedes --zi %.9e", ct3D, zInit);
+            endAxions();
+            return 1;
+        }
+        if (ct3D > zFinl)
+        {
+            LogError("--ct3D %.9e exceeds --zf %.9e", ct3D, zFinl);
+            endAxions();
+            return 1;
+        }
+        LogOut("Linear-to-3D transition fixed at tau = %.9e\n", ct3D);
+    }
+    else if (linearOnly)
+    {
+        LogNotice("[KM] Linear-only evolution selected: no 3D transition");
+    }
+    else
+    {
+        LogOut("Linear-to-3D transition uses the 10%% fluctuation criterion\n");
+    }
+
+    /* Resolve the fastest possible subhorizon phase variation across adjacent
+     * radial samples at the handoff.  An integer subdivision keeps the mapping
+     * from a lattice radius sqrt(modP) to the radial table especially cheap. */
+    constexpr double kmMaximumPhaseStep = 0.1;
+    const double latticeKStep = 2.0*M_PI/myCosmos.PhysSize();
+    const double kmResolutionTime = ct3D > 0.0 ? ct3D : zFinl;
+    const size_t automaticKmModeSubdivisions = linearOnly ? 1 :
+        std::max<size_t>(1, static_cast<size_t>(std::ceil(
+            latticeKStep*kmResolutionTime/kmMaximumPhaseStep)));
+    const double maximumLatticeShell = std::sqrt(3.0)
+        *double(myCosmos.ICData().Nx/2 - 1);
+    const size_t automaticKmModeCount = static_cast<size_t>(std::ceil(
+        maximumLatticeShell*double(automaticKmModeSubdivisions))) + 2;
+    const size_t requestedKmModeCount = deninfa.nbinsspec > 0
+        ? static_cast<size_t>(deninfa.nbinsspec) : 0;
+    const size_t kmModeCount = std::max(automaticKmModeCount,
+                                        requestedKmModeCount);
+    /* Two entries cover k=0 and the upper interpolation guard.  The remaining
+     * intervals span the same physical lattice range, regardless of how many
+     * bins --nbinsspec requests. */
+    const double kmModeScale = kmModeCount > automaticKmModeCount
+        ? double(kmModeCount-2)/maximumLatticeShell
+        : double(automaticKmModeSubdivisions);
+    myCosmos.ICData().kmModeCount = kmModeCount;
+    myCosmos.ICData().kmModeScale = kmModeScale;
+    if (linearOnly && kmModeCount == automaticKmModeCount)
+        LogOut("KM radial modes: unrefined linear-only grid, Delta k %.9e "
+               "(approximately N radial modes)\n", latticeKStep);
+    else
+        LogOut("KM radial modes: %zu bins over the fixed lattice range, Delta k %.9e, "
+               "estimated phase step %.6g at tau %.6g\n",
+               kmModeCount, latticeKStep/kmModeScale,
+               latticeKStep*kmResolutionTime/kmModeScale,
+               kmResolutionTime);
+
     // The homogeneous initial angle and velocity are supplied separately.
     double theta1 = 1.0, vheta1 = 0.0;
     double epsilon1 = 0.0, vepsilon1 = 0.0;
@@ -132,32 +205,49 @@ int	main (int argc, char *argv[])
     LogOut("\n               vheta1 = %.5e                 \n",vheta1);
 	LogOut("\n-------------------------------------------------\n\n");
 
+	/* ic.dat specifies the homogeneous solution at the reference time tau=1.
+	 * For an earlier automatic start, back-evolve the massless kinetic solution
+	 * Theta' propto R^-2.  kini uses radiation domination, R=tau. */
+	const double taui = myCosmos.ICData().zi;
+	double thetaIni = theta1;
+	double vthetaIni = vheta1;
+	double epsilonIni = epsilon1;
+	double vepsilonIni = vepsilon1;
+	if (taui > 0.0 && taui < 1.0)
+	{
+		const long double tau = static_cast<long double>(taui);
+		const long double epsilonPrimeOne = static_cast<long double>(vepsilon1);
+		const long double epsilonAtStart = static_cast<long double>(epsilon1)
+			+ epsilonPrimeOne*(1.0L - 1.0L/tau);
+		const long double pi = std::acos(static_cast<long double>(-1.0));
+		epsilonIni = static_cast<double>(epsilonAtStart);
+		thetaIni = static_cast<double>(pi - epsilonAtStart);
+		vepsilonIni = static_cast<double>(epsilonPrimeOne/(tau*tau));
+		vthetaIni = -vepsilonIni;
+		LogOut("Back-evolved tau=1 kinetic IC to tau=%.6e: theta=%.16e theta'=%.16e\n",
+		       taui, thetaIni, vthetaIni);
+	}
+
 
 // 1st we use linear evolution
 myCosmos.ICData().fType = FIELD_AXION;
 myCosmos.ICData().linmodevol = true;
-myCosmos.ICData().lme_no_rhs = false;
 myCosmos.ICData().cType      = CONF_KM;
-myCosmos.ICData().km_ic_physical = true;
+myCosmos.ICData().kmInitialIsTheta = true;
+myCosmos.ICData().kmInitialField = thetaIni;
+myCosmos.ICData().kmInitialDerivative = vthetaIni;
+if (myCosmos.ICData().lme_no_rhs)
+    LogOut("Linear gravitational source disabled by --lme-no-rhs\n");
 
 myCosmos.SetQcdPot  ( V_PQ1 | V_QCDC );
-myCosmos.SetQcdExp  (8.0);
-myCosmos.SetUeC  (false);
-LogOut("Using analytic QCD cosmology with susceptibility exponent n = 8\n");
-
-// Rank 0 writes the shared radial spectrum; all ranks wait before reading it.
-int spectrumReady = 1;
-if (commRank() == 0)
-    spectrumReady = genSpecKineticMis(
-        myCosmos.ICData().Nx, myCosmos.PhysSize(), theta1, vheta1) ? 1 : 0;
-MPI_Bcast(&spectrumReady, 1, MPI_INT, 0, MPI_COMM_WORLD);
-commSync();
-
-if (!spectrumReady)
+if (!myCosmos.UeC())
 {
-    LogOut("Error: could not write initialspectrum.dat\n");
-    endAxions();
-    return 1;
+    myCosmos.SetQcdExp(8.0);
+    LogOut("Using analytic QCD cosmology with susceptibility exponent n = 8\n");
+}
+else
+{
+    LogOut("Using the physical fA-normalized cosmology and primordial spectral tilt\n");
 }
 
 // printIcData(myCosmos.ICData());
@@ -175,7 +265,6 @@ MeasData lm;
 pType = PROP_MODES | PROP_RKN4;
 
 Scalar *axion;
-double taui = myCosmos.ICData().zi;
 sPrec = FIELD_DOUBLE;
 axion = new Scalar (&myCosmos, 1, 1, sPrec, cDev, taui, lowmem, zGrid, myCosmos.ICData().fType, lType, myCosmos.ICData().Nghost);
 
@@ -184,17 +273,22 @@ axion = new Scalar (&myCosmos, 1, 1, sPrec, cDev, taui, lowmem, zGrid, myCosmos.
  * Replace it with the value obtained directly from the high-precision input
  * and synchronize the compatibility psi0 slots.
  */
-*axion->epsilonV() = epsilon1;
-*axion->epsilonPV() = vepsilon1;
+*axion->epsilonV() = epsilonIni;
+*axion->epsilonPV() = vepsilonIni;
+axion->setEpsilonZeroMode(true);
 {
     const double pi = std::acos(-1.0);
     const double R = *axion->RV();
-    const double H = axion->BckGnd()->Rp(*axion->zV());
-    const double theta0 = pi - epsilon1;
-    const double theta0p = -vepsilon1;
+    const double conformalHubble = axion->BckGnd()->Rp(*axion->zV());
+    const double theta0 = pi - epsilonIni;
+    const double theta0p = -vepsilonIni;
     static_cast<double*>(axion->m_aCpu())[0] = R*theta0;
-    static_cast<double*>(axion->v_aCpu())[0] = R*(theta0p + H*theta0);
+    static_cast<double*>(axion->v_aCpu())[0] =
+        R*(theta0p + conformalHubble*theta0);
 }
+/* confKM prepares radial modes on the host.  Keep them resident on the GPU
+ * from the first relativistic linear step when --device gpu is selected. */
+axion->transferModesDev();
 
 initPropagator (pType, axion, myCosmos.QcdPot(),myCosmos.ICData().Nghost);
 tunePropagator (axion);
@@ -202,7 +296,8 @@ tunePropagator (axion);
 int counter = 0;
 int index   = 0;
 
-auto mult = makeShellMultiplicity(axion->NX(), axion->NModes ());
+auto mult = makeShellMultiplicity(axion->NX(), axion->NModes(),
+                                  myCosmos.ICData().kmModeScale);
 if (!writeMultiplicity(mult))
     LogOut("Warning: could not write mode multiplicities to out/nn.txt\n");
 // Multiplicity converts one radial amplitude per |k| shell into a 3D variance.
@@ -214,20 +309,122 @@ LogOut("Sigma at start %.3e \n", rms/(*axion->RV()));
 
 LogOut("Linear evolution %zu steps \n ",myCosmos.ICData().nSteps);
 
+bool linearPaxionStage = false;
+auto maximumRelativisticRatio = [&]() {
+    const double kMaximum =
+        std::sqrt(3.0)*M_PI*double(axion->Length())/myCosmos.PhysSize();
+    const double conformalMass = axion->AxionMass()*(*axion->RV());
+    return conformalMass > 0.0
+        ? kMaximum/conformalMass
+        : std::numeric_limits<double>::infinity();
+};
+auto curvatureWkbRatio = [&]() {
+    const double conformalMass = axion->AxionMass()*(*axion->RV());
+    return conformalMass > 0.0
+        ? axion->BckGnd()->Rpp(*axion->zV())/(conformalMass*conformalMass)
+        : std::numeric_limits<double>::infinity();
+};
+auto paxionControlsSatisfied = [&]() {
+    const bool ratioActive = paxionRatio > 0.0;
+    const bool timeActive = paxionTime > 0.0;
+    if (!ratioActive && !timeActive)
+        return false;
+    const bool ratioDue = !ratioActive
+                       || maximumRelativisticRatio() <= paxionRatio;
+    const bool timeDue = !timeActive || *axion->zV() >= paxionTime;
+    return ratioDue && timeDue;
+};
+auto convertLinearToPaxion = [&]() {
+	LogNotice("Linear theta-to-paxion transition at tau %.9e: "
+	          "kmax/(m_a R)=%.6e, (R''/R)/(m_a R)^2=%.6e",
+	          *axion->zV(), maximumRelativisticRatio(), curvatureWkbRatio());
+    resetPropagator(axion);
+	axion->transferModesCpu();
+    thetaModesToPaxion(axion);
+    initPropagator(PROP_MODES | PROP_RKN4, axion, myCosmos.QcdPot(),
+                   myCosmos.ICData().Nghost);
+    tunePropagator(axion);
+    linearPaxionStage = true;
+};
 
-while (i_tau < myCosmos.ICData().nSteps)
+if (paxionControlsSatisfied())
+    convertLinearToPaxion();
+
+
+while (i_tau < myCosmos.ICData().nSteps
+       && *axion->zV() < zFinl
+       && (ct3D <= 0.0 || *axion->zV() < ct3D))
 {
 
     double dtau_ = (uwDz) ? axion->dct_Adaptive() : (zFinl-zInit)/myCosmos.ICData().nSteps ;
+    if (*axion->zV() + dtau_ > zFinl)
+        dtau_ = zFinl - *axion->zV();
+    if (ct3D > 0.0 && *axion->zV() + dtau_ > ct3D)
+        dtau_ = ct3D - *axion->zV();
+    if (!linearPaxionStage && paxionTime > *axion->zV()
+        && *axion->zV()+dtau_ > paxionTime)
+        dtau_ = paxionTime-*axion->zV();
     propagate (axion, dtau_);
     counter++;
+    i_tau++;
+
+    /* Epsilon is only needed to protect a tiny hilltop displacement.  Once it
+     * is comfortably representable, move the homogeneous mode to the same
+     * vacuum-centred conformal variable used by the perturbations. */
+    constexpr double epsilonToConformalThreshold = 0.5;
+    if (!linearPaxionStage && axion->EpsilonZeroMode()
+        && std::abs(*axion->epsilonV()) >= epsilonToConformalThreshold)
+    {
+		axion->transferModesCpu();
+        const double pi = std::acos(-1.0);
+        const double theta = pi-*axion->epsilonV();
+        const double thetaPrime = -*axion->epsilonPV();
+        const long long vacuum = std::llround(theta/(2.0*pi));
+        const double q = theta-2.0*pi*double(vacuum);
+        const double Rnow = *axion->RV();
+        const double Hnow = axion->BckGnd()->Rp(*axion->zV());
+        static_cast<double *>(axion->m_aCpu())[0] = Rnow*q;
+        static_cast<double *>(axion->v_aCpu())[0] =
+            Rnow*(thetaPrime+Hnow*q);
+        static_cast<double *>(axion->m2_aCpu())[0] =
+            static_cast<double *>(axion->m_aCpu())[0];
+        axion->setThetaShift(int(2*vacuum));
+        axion->setEpsilonZeroMode(false);
+		axion->transferModesDev();
+		LogNotice("[KM] tau %.9e: epsilon/epsilon' -> Psi/Psi' "
+		          "(vacuum shift 2*pi*%lld)", *axion->zV(), vacuum);
+    }
+
+    if (!linearPaxionStage && paxionControlsSatisfied())
+        convertLinearToPaxion();
+
+    /* Paxion modes remain on the device between measurements.  Synchronize
+     * only when this step will actually inspect/write their amplitudes. */
+    const int pendingBinOld = int(std::floor(100.0*((*axion->zV())-dtau_)));
+    const int pendingBinNew = int(std::floor(100.0*(*axion->zV())));
+    if (pendingBinNew > pendingBinOld)
+        axion->transferModesCpu();
 
     const double R = *axion->RV();
     // double thetaMean = meanThetaPeriodic(thetaHist, static_cast<double*> (axion->m_aCpu())[0]/R, 1000);
-    const double epsilon0 = *axion->epsilonV();
-    const double thetaPrimeR = -R*(*axion->epsilonPV());
+    const double thetaCentered = linearPaxionStage ? 0.0
+        : static_cast<double *>(axion->m_aCpu())[0]/R;
+    const double thetaPrime = linearPaxionStage ? 0.0 :
+        (static_cast<double *>(axion->v_aCpu())[0]
+         -axion->BckGnd()->Rp(*axion->zV())
+          *static_cast<double *>(axion->m_aCpu())[0])/R;
+    const double epsilon0 = linearPaxionStage ? 0.0 : axion->EpsilonZeroMode()
+        ? *axion->epsilonV()
+        : std::remainder(std::acos(-1.0)-thetaCentered,
+                         2.0*std::acos(-1.0));
+    const double epsilonPrime0 = linearPaxionStage ? 0.0 : axion->EpsilonZeroMode()
+        ? *axion->epsilonPV() : -thetaPrime;
+    const double thetaPrimeR = R*thetaPrime;
     const double conformalMass = axion->AxionMass()*R;
-    const double theta_ref = std::sqrt(
+    const double theta_ref = linearPaxionStage ? std::abs(
+        std::complex<double>(static_cast<double *>(axion->m_aCpu())[0],
+                             static_cast<double *>(axion->v_aCpu())[0]))
+        : std::sqrt(
         std::pow(std::sin(epsilon0), 2) +
         std::pow(thetaPrimeR/(conformalMass*R), 2));
     int binOld = int(std::floor(100.0*((*axion->zV())-dtau_ )));
@@ -242,15 +439,20 @@ while (i_tau < myCosmos.ICData().nSteps)
 				index++;
 				// i_meas++ ;
                 double var = fluctuationTheta3D_radial(static_cast<double*> (axion->m_aCpu()), mult, axion->NX());
-                double rms = std::sqrt(var)/R;
+                double rms = linearPaxionStage ? std::sqrt(var) : std::sqrt(var)/R;
                 LogOut("Meas %d Tau %.6e dtau %.3e thetaamp %.3e sigma %.3e "
                        "epsilon %.16e epsilonprime %.16e\n",
                     index, *axion->zV(), dtau_, theta_ref, rms,
-                    *axion->epsilonV(), *axion->epsilonPV());
-                if (rms > 0.1 * theta_ref)
+                    epsilon0, epsilonPrime0);
+                if (!linearOnly && !linearPaxionStage && ct3D == 0.0
+                    && rms > 0.1 * theta_ref)
                     break;
     }
-    i_tau++;
+
+    if (ct3D > 0.0
+        && (*axion->zV() >= ct3D
+            || std::abs(*axion->zV() - ct3D) < 1.0e-12))
+        break;
 }
 
 meas_lin.index   = index;
@@ -260,18 +462,82 @@ lm = Measureme (axion, meas_lin);
 index++;
 LogOut("Linear evolution ended with %d steps \n ",i_tau);
 
+if (linearOnly)
+{
+    LogNotice("[KM] Linear-only evolution finished at tau %.9e after %d steps",
+              *axion->zV(), i_tau);
+    delete axion;
+    endAxions();
+    return 0;
+}
+
+LogNotice("Linear-to-3D transition at tau %.9e after %d linear steps",
+          *axion->zV(), i_tau);
+
 
 // Convert the evolved radial modes into a real-space 3D axion configuration.
-const double sigmaLinear = std::sqrt(fluctuationTheta3D_interpolated(
-    static_cast<double*>(axion->m_aCpu()), axion->NModes(), axion->NX()))
+const double sigmaLinear = linearPaxionStage ? 0.0 : std::sqrt(fluctuationTheta3D_interpolated(
+    static_cast<double*>(axion->m_aCpu()), axion->NModes(), axion->NX(),
+    myCosmos.ICData().kmModeScale))
     / *axion->RV();
 
 LogOut("Creating 3D configuration  \n ");
-myCosmos.ICData().km_use_mv_a_data = true;
+/* Near a stationary hilltop, storing Psi=R Theta loses the tiny displacement
+ * in the subtraction pi-Theta.  Switch only that regime to the angular,
+ * integer-pi-shifted representation.  A sizeable velocity keeps the legacy
+ * conformal representation, which is the safer kinetic-misalignment choice. */
+constexpr double angularEpsilonThreshold = 1.0e-2;
+constexpr double angularVelocityThreshold = 1.0e-2;
+const double epsilonAtHandoff = axion->EpsilonZeroMode()
+    ? *axion->epsilonV()
+    : std::remainder(std::acos(-1.0)
+        -static_cast<double *>(axion->m_aCpu())[0]/(*axion->RV()),
+        2.0*std::acos(-1.0));
+const double epsilonPrimeAtHandoff = axion->EpsilonZeroMode()
+    ? *axion->epsilonPV()
+    : -(static_cast<double *>(axion->v_aCpu())[0]
+        -axion->BckGnd()->Rp(*axion->zV())
+         *static_cast<double *>(axion->m_aCpu())[0])
+      /(*axion->RV());
+#ifdef USE_GRAV
+const bool automaticShiftedTheta = std::abs(epsilonAtHandoff) < angularEpsilonThreshold
+                                && std::abs(epsilonPrimeAtHandoff) < angularVelocityThreshold;
+const bool useShiftedTheta = thetaRepresentation < 0
+                           ? automaticShiftedTheta
+                           : thetaRepresentation == 1;
+#else
+/* The first angular propagator is deliberately restricted to USE_GRAV. */
+const bool useShiftedTheta = false;
+if (thetaRepresentation == 1)
+{
+    LogError("Angular Theta representation requires a USE_GRAV build");
+    return 1;
+}
+#endif
+if (linearPaxionStage)
+{
+	LogNotice("Creating the 3D field directly as Re(Upsilon), Im(Upsilon)");
+}
+else if (useShiftedTheta)
+{
+    axion->setConformal(false);
+    axion->setThetaShift(1);
+	LogNotice("[KM] tau %.9e: epsilon/epsilon' -> shifted Theta/Theta' "
+	          "(shift pi)", *axion->zV());
+}
+else
+{
+    axion->setConformal(true);
+    axion->setThetaShift(0);
+	LogNotice("[KM] tau %.9e: 3D representation Psi/Psi' (zero shift)",
+	          *axion->zV());
+}
+myCosmos.ICData().kmFromLinearModes = true;
 genConf (&myCosmos, axion);
 myCosmos.ICData().linmodevol = false;
+myCosmos.ICData().kmFromLinearModes = false;
 
-const double sigmaSpatial = spatialThetaSigma(axion);
+const double sigmaSpatial = linearPaxionStage ? 0.0 : spatialThetaSigma(axion);
 const double sigmaRatio = sigmaLinear > 0.0 ? sigmaSpatial/sigmaLinear : 0.0;
 const double sigmaRelativeDifference = sigmaLinear > 0.0 ? std::abs(sigmaRatio - 1.0) : 0.0;
 LogOut("KM conversion sigma test: linear %.6e spatial %.6e ratio %.6e rel.diff %.3e\n",
@@ -279,6 +545,11 @@ LogOut("KM conversion sigma test: linear %.6e spatial %.6e ratio %.6e rel.diff %
 
 MeasInfo meas_NL = deninfa;
 meas_NL.measdata = meas_NL.measdata | MEAS_BINTHETA;
+bool paxionStage = axion->Field() == FIELD_PAXION;
+if (paxionStage)
+    meas_NL.measdata = static_cast<MeasureType>(
+        static_cast<unsigned int>(meas_NL.measdata)
+        & ~static_cast<unsigned int>(MEAS_BINTHETA));
 meas_NL.index    = index;
 meas_NL.propstep = i_tau;
 
@@ -292,20 +563,17 @@ if (cDev == DEV_GPU)
 {
     LogOut("Transferring converted 3D configuration to GPU\n");
     axion->transferDev(FIELD_MV);
+    axion->transferGravityDev();
 }
 pType = PROP_BASE | PROP_RKN4;
 initPropagator (pType, axion, myCosmos.QcdPot(),myCosmos.ICData().Nghost);
 tunePropagator (axion);
 
-/*
- * Pick a point only after the random Fourier phases have been realised.
- * A nonzero --idxprint remains an explicit override; otherwise track the
- * largest full axion energy density at the linear-to-spatial handoff.
- */
+/* Track the normal --idxprint point.  Do not build an energy-density map at
+ * the handoff: low-memory GPU evolution intentionally has no device m2
+ * workspace, and the map is not needed by the dynamics. */
 double trackedTransitionDensity = 0.0;
-const bool requestedTrackedPoint = deninfa.idxprint != 0;
-const size_t trackedPoint = selectTrackedPoint(
-    axion, requestedTrackedPoint, deninfa.idxprint, trackedTransitionDensity);
+const size_t trackedPoint = deninfa.idxprint;
 meas_NL.idxprint = trackedPoint;
 
 FILE *sampleFile = nullptr;
@@ -323,9 +591,14 @@ if (commRank() == trackedRank)
         std::fprintf(sampleFile,
             "# tau R mass field_a field_b derived_a derived_b transition_rho "
             "global_index x y z\n");
-        std::fprintf(sampleFile,
-            "# theta stage: field_a=psi field_b=psi' derived_a=theta "
-            "derived_b=theta'\n");
+        if (paxionStage)
+            std::fprintf(sampleFile,
+                "# paxion stage: field_a=Re(P) field_b=Im(P) "
+                "derived_a=|P|^2 derived_b=0\n");
+        else
+            std::fprintf(sampleFile,
+                "# theta stage: field_a=psi field_b=psi' derived_a=theta "
+                "derived_b=theta'\n");
         std::fflush(sampleFile);
     }
 }
@@ -343,31 +616,18 @@ LogOut("Initial spatial measurement at linear-to-3D conversion: %05d\n", index);
 lm = Measureme(axion, meas_NL);
 index++;
 
-bool paxionStage = false;
-auto maximumRelativisticRatio = [&]() {
-    const double kMaximum =
-        std::sqrt(3.0)*M_PI*double(axion->Length())/myCosmos.PhysSize();
-    const double conformalMass = axion->AxionMass()*(*axion->RV());
-    return conformalMass > 0.0
-        ? kMaximum/conformalMass
-        : std::numeric_limits<double>::infinity();
-};
-
 auto paxionTransitionDue = [&]() {
     if (paxionStage)
         return false;
-    const bool ratioDue =
-        paxionRatio > 0.0 && maximumRelativisticRatio() <= paxionRatio;
-    const bool timeDue =
-        paxionTime > 0.0 && *axion->zV() >= paxionTime;
-    return ratioDue || timeDue;
+    return paxionControlsSatisfied();
 };
 
 auto convertToPaxion = [&]() {
     const double ratio = maximumRelativisticRatio();
-    LogOut("Theta-to-paxion transition at tau %.9e: "
-           "kmax/(m_a R)=%.6e (threshold %.6e)\n",
-           *axion->zV(), ratio, paxionRatio);
+	LogNotice("Theta-to-paxion transition at tau %.9e: "
+	          "kmax/(m_a R)=%.6e (threshold %.6e), "
+	          "(R''/R)/(m_a R)^2=%.6e",
+	          *axion->zV(), ratio, paxionRatio, curvatureWkbRatio());
     LogOut("Paxion UV-collapse control: FAT=%s msa=%.6g\n",
            myCosmos.FAT() ? "on" : "off", myCosmos.MAa());
     if (!myCosmos.FAT())
@@ -383,8 +643,15 @@ auto convertToPaxion = [&]() {
     lm = Measureme(axion, meas_NL);
     index++;
 
+    const double expectedNumber = expectedPaxionNumber(axion);
     resetPropagator(axion);
-    thetaToPaxion(axion);
+    axionToPaxion(axion);
+    const double convertedNumber = spatialPaxionNumber(axion);
+    const double numberRelativeDifference = expectedNumber > 0.0
+        ? std::abs(convertedNumber/expectedNumber-1.0) : 0.0;
+    LogOut("Theta-to-paxion number continuity: expected %.16e converted "
+           "%.16e rel.diff %.3e\n", expectedNumber, convertedNumber,
+           numberRelativeDifference);
     pType = PROP_BASE | PROP_RKN4;
     initPropagator(pType, axion, myCosmos.QcdPot(),
                    myCosmos.ICData().Nghost);
@@ -414,10 +681,18 @@ auto convertToPaxion = [&]() {
     index++;
 };
 
-LogOut("Paxion transition control: kmax/(m_a R) <= %.6g%s\n",
-       paxionRatio, paxionRatio > 0.0 ? "" : " (disabled)");
+if (paxionRatio > 0.0)
+    LogOut("Paxion ratio control: kmax/(m_a R) <= %.6g\n", paxionRatio);
+else
+    LogOut("Paxion ratio control disabled\n");
 if (paxionTime > 0.0)
-    LogOut("Explicit paxion transition time: %.9e\n", paxionTime);
+    LogOut("Paxion time control: tau >= %.9e\n", paxionTime);
+else
+    LogOut("Paxion time control disabled\n");
+if (paxionRatio <= 0.0 && paxionTime <= 0.0)
+    LogOut("Paxion transition disabled: remaining in the relativistic field\n");
+else if (paxionRatio > 0.0 && paxionTime > 0.0)
+    LogOut("Both paxion controls active: both must be satisfied\n");
 
 if (paxionTransitionDue())
     convertToPaxion();
@@ -751,6 +1026,7 @@ size_t selectTrackedPoint(Scalar *axion, bool useRequestedPoint,
            "transition density %.9e, owner rank %d\n",
            useRequestedPoint ? "requested" : "maximum-density",
            globalIndex, x, y, z, selectedDensity, globalPair.rank);
+
     return globalIndex;
 }
 
@@ -835,6 +1111,91 @@ void printSpatialSample(FILE *file, Scalar *axion, size_t globalIndex,
     std::fflush(file);
 }
 
+double expectedPaxionNumber(Scalar *axion)
+{
+    /* Evaluate the exact local map used by th2PaxionXeon without modifying
+     * the relativistic field.  This makes the conversion diagnostic sensitive
+     * to representation shifts, Hubble terms, and the adiabatic zeta term. */
+    const double *field = static_cast<const double *>(axion->mStart());
+    const double *velocity = static_cast<const double *>(axion->vCpu());
+    const double R = *axion->RV();
+    const double tau = *axion->zV();
+    const double hubble = axion->BckGnd()->Rp(tau);
+    const double omega = axion->AxionMass()*R;
+    if (!(omega > 0.0))
+        return 0.0;
+
+    const bool conformal = axion->Conformal();
+    const long double offset = static_cast<long double>(axion->ThetaShift())
+                             *std::acos(-1.0L);
+    long double localThetaSum = 0.0L;
+    #pragma omp parallel for reduction(+:localThetaSum) schedule(static)
+    for (size_t idx=0; idx<axion->Size(); ++idx)
+    {
+        const size_t memory = kiniUnfoldIndex(idx,axion);
+        localThetaSum += conformal
+            ? static_cast<long double>(field[memory])/static_cast<long double>(R)+offset
+            : static_cast<long double>(field[memory])+offset;
+    }
+    long double globalThetaSum = 0.0L;
+    MPI_Allreduce(&localThetaSum,&globalThetaSum,1,MPI_LONG_DOUBLE,MPI_SUM,
+                  MPI_COMM_WORLD);
+    const long double count = static_cast<long double>(axion->Size())
+                            *static_cast<long double>(commSize());
+    const long double twoPi = 2.0L*std::acos(-1.0L);
+    const long double vacuum = twoPi*std::llround(globalThetaSum/count/twoPi);
+    const double zeta = axion->BckGnd()->DlogMARDlogct(tau)/(2.0*tau*omega);
+    const double root = std::sqrt(0.5*omega);
+
+    long double localNumber = 0.0L;
+    #pragma omp parallel for reduction(+:localNumber) schedule(static)
+    for (size_t idx=0; idx<axion->Size(); ++idx)
+    {
+        const size_t memory = kiniUnfoldIndex(idx,axion);
+        double psi, psiPrime;
+        if (conformal)
+        {
+            const double branch = double(offset-vacuum);
+            psi = field[memory]+R*branch;
+            psiPrime = velocity[memory]+hubble*R*branch;
+        }
+        else
+        {
+            const double q = field[memory]+double(offset-vacuum);
+            psi = R*q;
+            psiPrime = R*(velocity[memory]+hubble*q);
+        }
+        const double re = root*psi;
+        const double im = psiPrime/(2.0*root)+zeta*re;
+        localNumber += static_cast<long double>(re)*static_cast<long double>(re)
+                     + static_cast<long double>(im)*static_cast<long double>(im);
+    }
+    long double globalNumber = 0.0L;
+    MPI_Allreduce(&localNumber,&globalNumber,1,MPI_LONG_DOUBLE,MPI_SUM,
+                  MPI_COMM_WORLD);
+    return double(globalNumber);
+}
+
+double spatialPaxionNumber(Scalar *axion)
+{
+    const double *re = static_cast<const double *>(axion->mStart());
+    const double *im = static_cast<const double *>(axion->vStart());
+    long double localNumber = 0.0L;
+    #pragma omp parallel for reduction(+:localNumber) schedule(static)
+    for (size_t idx=0; idx<axion->Size(); ++idx)
+    {
+        const size_t memory = kiniUnfoldIndex(idx,axion);
+        localNumber += static_cast<long double>(re[memory])
+                     * static_cast<long double>(re[memory])
+                     + static_cast<long double>(im[memory])
+                     * static_cast<long double>(im[memory]);
+    }
+    long double globalNumber = 0.0L;
+    MPI_Allreduce(&localNumber,&globalNumber,1,MPI_LONG_DOUBLE,MPI_SUM,
+                  MPI_COMM_WORLD);
+    return double(globalNumber);
+}
+
 
 
 
@@ -893,40 +1254,17 @@ void printIcData(const IcData &ic)
 	<< "uEvolAll    = " << ic.uEvolAll        << '\n'
 	<< "uDampNone   = " << ic.uDampNone       << '\n'
 	<< "linmodevol  = " << ic.linmodevol      << '\n'
-	<< "lme_no_rhs  = " << ic.lme_no_rhs      << '\n';
+	<< "lme_no_rhs  = " << ic.lme_no_rhs      << '\n'
+	<< "paxion_no_rhs = " << ic.paxion_no_rhs << '\n'
+	<< "kmModeCount = " << ic.kmModeCount << '\n'
+	<< "kmModeScale = " << ic.kmModeScale << '\n'
+	<< "kmInitialField      = " << ic.kmInitialField << '\n'
+	<< "kmInitialDerivative = " << ic.kmInitialDerivative << '\n'
+	<< "kmInitialIsTheta    = " << ic.kmInitialIsTheta << '\n';
 }
 
-bool genSpecKineticMis(size_t N, double L,
-                       double theta1, double vtheta1,
-                       bool hom )
-{
-    constexpr double pi = 3.14159265358979323846;
-
-    std::ofstream out("initialspectrum.dat");
-    if (!out)
-        return false;
-
-    const double k0 = 2.0*pi/L;
-
-    // kini marks this spectrum as physical: theta_k and theta'_k.
-    out << std::setprecision(17);
-    out << theta1 << " " << vtheta1 << "\n";
-
-    // Higher modes
-    for (size_t i = 1; i < 2*N; i++)
-    {
-        double k = k0*i;
-
-        double m = hom ? 0.0
-                       : 4.5e-5*std::pow(L*k,-1.5)*vtheta1;
-
-        out << m << " 0.0\n";
-    }
-
-    return bool(out);
-}
-
-std::vector<size_t> makeShellMultiplicity(size_t N, size_t kMax)
+std::vector<size_t> makeShellMultiplicity(size_t N, size_t kMax,
+                                          double modeScale)
 {
 	std::vector<size_t> mult(kMax, 0);
 
@@ -946,7 +1284,8 @@ std::vector<size_t> makeShellMultiplicity(size_t N, size_t kMax)
 			int nz = (iz <= NN/2) ? iz : iz-NN;
 
 			size_t k = static_cast<size_t>(
-				std::llround(std::sqrt(double(nx*nx + ny*ny + nz*nz)))
+				std::llround(modeScale
+				             *std::sqrt(double(nx*nx + ny*ny + nz*nz)))
 			);
 
 			if (k < kMax)
@@ -994,7 +1333,8 @@ double fluctuationTheta3D_radial(
 double fluctuationTheta3D_interpolated(
     const double *amp,
     size_t nModes,
-    size_t N)
+    size_t N,
+    double modeScale)
 {
     const int NN = static_cast<int>(N);
     const int kMax = NN/2 - 1;
@@ -1015,7 +1355,7 @@ double fluctuationTheta3D_interpolated(
         if (modP == 0 || modP > maxModP)
             continue;
 
-        const double shell = std::sqrt(double(modP));
+		const double shell = modeScale*std::sqrt(double(modP));
         const size_t lower = static_cast<size_t>(shell);
         if (lower + 1 >= nModes)
             continue;
@@ -1030,26 +1370,19 @@ double fluctuationTheta3D_interpolated(
 
 double spatialThetaSigma(Scalar *axion)
 {
-    const double R = *axion->RV();
+    const double fieldToTheta = axion->Conformal() ? 1.0/(*axion->RV()) : 1.0;
     const double *field = static_cast<double*>(axion->mStart());
     const size_t localSize = axion->Size();
     double localSum = 0.0;
-    double localSumSquare = 0.0;
 
-    #pragma omp parallel for reduction(+:localSum,localSumSquare)
+    #pragma omp parallel for reduction(+:localSum)
     for (size_t idx = 0; idx < localSize; idx++)
-    {
-        const double theta = field[idx]/R;
-        localSum += theta;
-        localSumSquare += theta*theta;
-    }
+        localSum += field[idx]*fieldToTheta;
 
     double globalSum = 0.0;
-    double globalSumSquare = 0.0;
     unsigned long long localCount = static_cast<unsigned long long>(localSize);
     unsigned long long globalCount = 0;
     MPI_Allreduce(&localSum, &globalSum, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(&localSumSquare, &globalSumSquare, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(&localCount, &globalCount, 1, MPI_UNSIGNED_LONG_LONG,
                   MPI_SUM, MPI_COMM_WORLD);
 
@@ -1058,8 +1391,22 @@ double spatialThetaSigma(Scalar *axion)
 
     const double norm = static_cast<double>(globalCount);
     const double mean = globalSum/norm;
-    const double meanSquare = globalSumSquare/norm;
-    return std::sqrt(std::max(0.0, meanSquare - mean*mean));
+    double localCenteredSquare = 0.0;
+
+    /* A one-pass <theta^2>-<theta>^2 loses tiny perturbations around a
+     * hilltop background of order pi.  Center first, then accumulate the
+     * fluctuation power. */
+    #pragma omp parallel for reduction(+:localCenteredSquare)
+    for (size_t idx = 0; idx < localSize; idx++)
+    {
+        const double delta = field[idx]*fieldToTheta - mean;
+        localCenteredSquare += delta*delta;
+    }
+
+    double globalCenteredSquare = 0.0;
+    MPI_Allreduce(&localCenteredSquare, &globalCenteredSquare, 1, MPI_DOUBLE,
+                  MPI_SUM, MPI_COMM_WORLD);
+    return std::sqrt(globalCenteredSquare/norm);
 }
 
 bool readIC(const std::string &fname,
@@ -1073,10 +1420,11 @@ bool readIC(const std::string &fname,
 	if (!fin)
 		return false;
 
-	std::string thetaText, velocityText, epsilonText;
+	std::string thetaText, velocityText, epsilonText, epsilonPrimeText;
 	if (!(fin >> thetaText >> velocityText))
 		return false;
 	const bool explicitEpsilon = bool(fin >> epsilonText);
+	const bool explicitEpsilonPrime = explicitEpsilon && bool(fin >> epsilonPrimeText);
 
 	try
 	{
@@ -1088,14 +1436,28 @@ bool readIC(const std::string &fname,
 		const long double pi = std::acos(static_cast<long double>(-1.0));
 		if (explicitEpsilon)
 		{
-			size_t thetaUsed = 0;
 			size_t epsilonUsed = 0;
-			const long double theta = std::stold(thetaText, &thetaUsed);
 			epsilon1 = std::stod(epsilonText, &epsilonUsed);
-			if (thetaUsed != thetaText.size()
-			    || epsilonText.empty() || epsilonUsed != epsilonText.size())
+			if (epsilonText.empty() || epsilonUsed != epsilonText.size())
 				return false;
-			theta1 = static_cast<double>(theta);
+
+			if (thetaText.rfind("pi-", 0) == 0 || thetaText.rfind("PI-", 0) == 0)
+			{
+				size_t deltaUsed = 0;
+				const std::string deltaText = thetaText.substr(3);
+				const long double delta = std::stold(deltaText, &deltaUsed);
+				if (deltaText.empty() || deltaUsed != deltaText.size())
+					return false;
+				theta1 = static_cast<double>(pi - delta);
+			}
+			else
+			{
+				size_t thetaUsed = 0;
+				const long double theta = std::stold(thetaText, &thetaUsed);
+				if (thetaUsed != thetaText.size())
+					return false;
+				theta1 = static_cast<double>(theta);
+			}
 		}
 		else if (thetaText.rfind("pi-", 0) == 0 || thetaText.rfind("PI-", 0) == 0)
 		{
@@ -1117,7 +1479,16 @@ bool readIC(const std::string &fname,
 		}
 
 		vtheta1 = static_cast<double>(velocity);
-		vepsilon1 = static_cast<double>(-velocity);
+		if (explicitEpsilonPrime)
+		{
+			size_t epsilonPrimeUsed = 0;
+			vepsilon1 = std::stod(epsilonPrimeText, &epsilonPrimeUsed);
+			if (epsilonPrimeText.empty()
+			    || epsilonPrimeUsed != epsilonPrimeText.size())
+				return false;
+		}
+		else
+			vepsilon1 = static_cast<double>(-velocity);
 	}
 	catch (const std::exception &)
 	{

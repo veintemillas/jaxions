@@ -341,6 +341,12 @@ def gm(address,something='summary',printerror=False):
 
     if (something == 'R'):
         return scaleFactorR ;
+    # Axion m/v representation.  Old files predate these attributes and are
+    # therefore conformal by definition.
+    if something in ('conformal', 'Conformal'):
+        return bool(f.attrs.get('Conformal', 1))
+    if something in ('thetaShift', 'Theta shift'):
+        return int(f.attrs.get('Theta shift', 0))
     # if loop
     if (something == 'ftype'):
         return ftype ;
@@ -997,7 +1003,9 @@ def gm(address,something='summary',printerror=False):
             return temp ;
         if (something == mapad+'theta') and (ftype in ('Axion', 'Axion Mod')):
             temp = np.array(f[mapad]['m'][()].reshape(Ny,N))
-            return temp/scaleFactorR ;
+            if bool(f.attrs.get('Conformal', 1)):
+                return temp/scaleFactorR
+            return temp + int(f.attrs.get('Theta shift', 0))*np.pi
         if (something == mapad+'vheta') and (ftype in ('Axion', 'Axion Mod')):
             temp = np.array(f[mapad]['v'][()].reshape(Ny,N))
             return temp ;
@@ -1021,12 +1029,18 @@ def gm(address,something='summary',printerror=False):
 
 
         if (something == 'mapEdens') and (ftype in ('Axion', 'Axion Mod')):
-            theta = np.array(f[mapad]['m'][()].reshape(N,N))/scaleFactorR
+            stored = np.array(f[mapad]['m'][()].reshape(N,N))
+            conformal = bool(f.attrs.get('Conformal', 1))
+            theta = (stored/scaleFactorR if conformal else
+                     stored + int(f.attrs.get('Theta shift', 0))*np.pi)
             massA2 = f.attrs[u'Axion mass']
             massA2 *= massA2
             mapa = massA2*2*np.sin(theta/2)**2
             kine = np.array(f['map']['v'][()].reshape(N,N))
-            mapa += ((kine - theta/ct)**2)/(2*ct*ct)
+            if conformal:
+                mapa += ((kine - theta/ct)**2)/(2*ct*ct)
+            else:
+                mapa += kine**2/(2*scaleFactorR**2)
             return mapa ;
 
     # 3D density maps

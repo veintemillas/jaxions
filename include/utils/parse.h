@@ -38,6 +38,10 @@ extern int    Nng;
 //extern double indi3;
 //extern double msa;
 extern double wDz;
+extern double ct3D;
+extern long long randomSeed;
+/* kini KM handoff: -1 auto, 0 conformal Psi/Psi', 1 angular Theta/Theta'. */
+extern int thetaRepresentation;
 extern double paxionRatio;
 extern double paxionTime;
 //extern double zthres;

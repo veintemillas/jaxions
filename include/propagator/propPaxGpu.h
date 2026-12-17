@@ -15,4 +15,19 @@ void propagatePaxGPU(
     const size_t zBlock,
     cudaStream_t stream
 );
+
+#ifdef USE_GRAV
+void rotatePaxionGravityGpu(
+    void *m, void *v, const void *grav, PropParms ppar, double dt,
+    size_t Vo, size_t Vf, FieldPrecision precision,
+    size_t xBlock, size_t yBlock, size_t zBlock, cudaStream_t stream);
+void updatePaxionGravityMomentumGpu(
+    const void *grav, void *gravP, PropParms ppar, double dz, double c,
+    size_t Vo, size_t Vf, FieldPrecision precision,
+    size_t xBlock, size_t yBlock, size_t zBlock, cudaStream_t stream);
+void updatePaxionGravityFieldGpu(
+    void *grav, const void *gravP, PropParms ppar, double dz, double d,
+    size_t Vo, size_t Vf, FieldPrecision precision,
+    size_t xBlock, size_t yBlock, size_t zBlock, cudaStream_t stream);
+#endif
 #endif

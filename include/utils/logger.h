@@ -12,6 +12,7 @@
 	#include<cstddef>
 	#include<algorithm>
 	#include<thread>
+	#include<mutex>
 
 	#include<cstdarg>
 	#include<cstring>
@@ -28,7 +29,7 @@
 
 	namespace AxionsLog {
 
-		constexpr long long int	logFreq	= 50000; // In microseconds
+		constexpr long long int	logFreq	= 1000000; // One second, in microseconds
 		constexpr size_t 	basePack = sizeof(ptrdiff_t)*5;
 
 		extern	const char	levelTable[3][16];
@@ -117,11 +118,12 @@
 		class	Logger {
 			private:
 				std::chrono::time_point<std::chrono::high_resolution_clock> logStart;
+				std::chrono::time_point<std::chrono::high_resolution_clock> lastFlush;
 				std::ofstream		oFile;
 				const LogMpi		mpiType;
 				std::vector<Msg>	msgStack;
+				std::mutex		logMutex;
 				const VerbosityLevel	verbose;
-				bool			logRunning;
 				volatile bool		logWriting ;
 
 				void	printMsg	(const Msg &myMsg) noexcept {
@@ -226,9 +228,9 @@
 					// Let's force a sync before recording the starting time, so all the ranks more or less agree on this
 					commSync();
 					logStart = std::chrono::high_resolution_clock::now();
+					lastFlush = logStart;
 
 					if (commRank() == 0) {
-						logRunning = true;
 						do {
 							idx++;
 							ss.str("");
@@ -238,24 +240,19 @@
 
 						oFile.open(ss.str().c_str(), std::ofstream::out);
 						banner();
-
-						std::thread([&](){
-							while (logRunning) {
-								std::this_thread::sleep_for(std::chrono::microseconds(logFreq));
-								flushLog();
-							}
-						}).detach();
 					}
 
 				}
 
 				// Stops logger in preparation for an MPI shutdown
-				void	stop		() { logRunning = false; usleep(logFreq); }
+				void	stop		() {}
 
 				// Receives pending MPI messages and flushes them to disk
 				void	flushLog	() {
 					if (omp_get_thread_num() != 0)
 						return;
+
+					std::lock_guard<std::mutex> guard(logMutex);
 
 					// Get all the messages
 					if (mpiType == ALL_RANKS) {
@@ -265,6 +262,7 @@
 
 					flushStack();
 					flushDisk();
+					lastFlush = std::chrono::high_resolution_clock::now();
 				}
 
 				~Logger()
@@ -300,6 +298,11 @@
 					if (mpiType == ZERO_RANK && myRank != 0)
 						return;
 
+					/* msgStack and oFile are shared by all OpenMP callers.  Logging is
+					 * deliberately synchronous: a detached flushing thread used to
+					 * sort/erase this vector while push_back reallocated it. */
+					std::lock_guard<std::mutex> guard(logMutex);
+
 					switch	(level) {
 
 						case	LOG_MSG:
@@ -307,7 +310,7 @@
 							// We push the messages in the stack and we flush them later
 							msgStack.push_back(std::move(Msg(level, omp_get_thread_num(), format, vars...)));
 
-							if	(std::chrono::duration_cast<std::chrono::microseconds> (std::chrono::high_resolution_clock::now() - logStart).count() > logFreq)
+							if	(std::chrono::duration_cast<std::chrono::microseconds> (std::chrono::high_resolution_clock::now() - lastFlush).count() > logFreq)
 								mustFlush = true;
 							break;
 						}
@@ -377,6 +380,7 @@
 
 						flushStack();
 						flushDisk();
+						lastFlush = std::chrono::high_resolution_clock::now();
 						mustFlush = false;
 					}
 				}
@@ -389,6 +393,11 @@
 		};
 
 		extern std::shared_ptr<Logger> myLog;
+
+		/* Rare program-stage milestones belong both in the interactive output and
+		 * in axion.log.0.  Unlike ordinary diagnostic messages, emit them
+		 * synchronously and only from rank zero. */
+		void logNotice(const char *file, int line, const char *format, ...);
 	};
 
 	void	createLogger(const int index, const LogMpi logMpi, const VerbosityLevel verb);
@@ -398,6 +407,7 @@
 	#define	LogError(...)		((*(AxionsLog::myLog))(LOG_ERROR, __FILE__, __LINE__, __VA_ARGS__))
 	#define	LogMsg(verb, ...)	do { if (AxionsLog::myLog->Verbosity() >= verb) { ((*(AxionsLog::myLog))(LOG_MSG, __FILE__, __LINE__, __VA_ARGS__)); } } while(0)
 	#define LogOut(...) 		do { if (!commRank()) { printf(__VA_ARGS__); fflush(stdout); } } while(0)
+	#define LogNotice(...)	(AxionsLog::logNotice(__FILE__, __LINE__, __VA_ARGS__))
 	#define	LogFlush()		(AxionsLog::myLog->flushLog())
 	#define	Timer()			(AxionsLog::myLog->runTime())
 #endif

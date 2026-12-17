@@ -765,6 +765,7 @@
 			// MASK for those that require energy saved in m2
 			MEAS_NEEDENERGYM2 = 574984,				// 8 + 512 + 1024 + 16384 + 32768 + 524288
 			MEAS_LINMODES			= 1048576,
+			MEAS_GRAV         = 2097152, // basic statistics of grav and grav_p
 		}	MeasureType;
 
 //Used when energy is called
@@ -932,8 +933,22 @@
 			bool          uDampNone;
 			bool          linmodevol;
 			bool          lme_no_rhs;
-			bool          km_use_mv_a_data;
-			bool          km_ic_physical = false;
+			/* Keep the relativistic metric source, but disable it after the
+			 * linear theta-to-paxion handoff.  This isolates the Bogoliubov
+			 * self-interaction using the physically seeded theta modes. */
+			bool          paxion_no_rhs = false;
+			bool          kmFromLinearModes = false;
+			/* Radial KM sampling.  kini derives these from --nbinsspec and
+			 * raises the resolution automatically when a late 3D handoff needs
+			 * finer phase sampling.  The scale is the number of radial intervals
+			 * per fundamental 3D lattice momentum. */
+			size_t        kmModeCount = 0;
+			double        kmModeScale = 1.0;
+			/* KM homogeneous input at zi.  If kmInitialIsTheta is true these
+			 * are Theta and Theta'; otherwise they are Psi=R Theta and Psi'. */
+			double        kmInitialField = 0.0;
+			double        kmInitialDerivative = 0.0;
+			bool          kmInitialIsTheta = false;
 		}	IcData;
 
 		typedef	struct	MomParms_v
@@ -947,11 +962,25 @@
 			FieldType     ftype;
 			std::vector<double>     mfttab;
 			std::vector<double>     vfttab;
+			const double*  kmPsiTable = nullptr;
+			const double*  kmPsiPrimeXTable = nullptr;
+			double         kmPhiNorm = 0.0;
+			double         kmPhiKExponent = 0.0;
+			double         kmVelocity = 0.0;
+			bool           kmAnalyticIc = false;
+			double         kmModeScale = 1.0;
+			/* MOM_KM normally produces Psi and Psi'.  Set this false to
+			 * produce q=Theta-thetaShift*pi and Theta' directly. */
+			bool           kmConformal = true;
+			double         kmScaleFactor = 1.0;
+			double         kmConformalHubble = 0.0;
 			bool 	      cmplx;
 			bool          randommom = true;
 			bool          setmom0   = false;
 			void*         mp;
 			void*         vp;
+			void*         gp = nullptr;
+			void*         gpp = nullptr;
 			std::vector<double>         xx;
 			std::vector<double>         yy;
 			std::vector<double>         zz;
@@ -1004,6 +1033,8 @@
 			double   ct;
 			double   *PC;
 			double   *PCp;
+			/* Device copy of PC in the field precision.  Scalar owns it. */
+			const void *PCd;
 			double   ood2a;
 			double   massA;
 			double   massA2;

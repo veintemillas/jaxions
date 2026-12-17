@@ -1727,6 +1727,15 @@ void	SpecBin::nRun	(nRunType nrt) {
 			Float *v   = static_cast<Float*>(field->vCpu());
 			Float *m2  = static_cast<Float*>(field->m2Cpu());
 			Float *m2h  = static_cast<Float*>(field->m2half());
+			const bool conformal = field->Conformal();
+			const Float thetaOffset = static_cast<Float>(field->ThetaShift()*M_PI);
+			const Float calH = static_cast<Float>(Rpp/Rscale);
+			auto spectralPsi = [=](const Float q) {
+				return conformal ? q : static_cast<Float>(Rscale)*(q+thetaOffset);
+			};
+			auto spectralPsiPrime = [=](const Float q, const Float qp) {
+				return conformal ? qp : static_cast<Float>(Rscale)*(qp+calH*(q+thetaOffset));
+			};
 
 			char *strdaa = static_cast<char *>(static_cast<void *>(field->sData()));
 
@@ -1743,7 +1752,7 @@ void	SpecBin::nRun	(nRunType nrt) {
 			if (nrt & (NRUN_G | NRUN_CG | NRUN_V | NRUN_CV) )
 			{
 				LogMsg(VERB_HIGH,"[nRun] GV loop (Axion)") ;
-				if (mask & SPMASK_FLAT){
+				if ((mask & SPMASK_FLAT) && conformal){
 					#pragma omp parallel for schedule(static)
 					for (uint sl=0; sl<Sm; sl++) {
 						auto	oOff = sl*field->DataSize()* Ly;
@@ -1763,7 +1772,7 @@ void	SpecBin::nRun	(nRunType nrt) {
 
 								switch(mask){
 									case SPMASK_AXITV:
-											m2[odx] = m[idx]*0.5*(1-std::tanh(5*(m2h[idx]/ethres-1)));
+											m2[odx] = spectralPsi(m[idx])*0.5*(1-std::tanh(5*(m2h[idx]/ethres-1)));
 										break;
 									default:
 									case SPMASK_AXIT:
@@ -1771,7 +1780,7 @@ void	SpecBin::nRun	(nRunType nrt) {
 											if (strdaa[idx] & STRING_MASK)
 													m2[odx] = 0 ;
 											else
-													m2[odx] = m[idx];
+												m2[odx] = spectralPsi(m[idx]);
 										break;
 								} //end mask
 						}}} // end last volume loop
@@ -1789,7 +1798,7 @@ void	SpecBin::nRun	(nRunType nrt) {
 			{
 				if (nrt & NRUN_K) {
 					LogMsg(VERB_HIGH,"[nRun] K loop (Axion)") ;
-					if (mask & SPMASK_FLAT){
+					if ((mask & SPMASK_FLAT) && conformal){
 						// Copy v -> m2 with padding
 						#pragma omp parallel for schedule(static)
 						for (uint sl=0; sl<Sm; sl++) {
@@ -1810,7 +1819,7 @@ void	SpecBin::nRun	(nRunType nrt) {
 
 									switch(mask){
 										case SPMASK_AXITV:
-											m2[odx] = v[idx]*0.5*(1-std::tanh(5*(m2h[idx]/ethres-1)));
+											m2[odx] = spectralPsiPrime(m[idx],v[idx])*0.5*(1-std::tanh(5*(m2h[idx]/ethres-1)));
 											break;
 										default:
 										case SPMASK_AXIT:
@@ -1818,14 +1827,13 @@ void	SpecBin::nRun	(nRunType nrt) {
 											if (strdaa[idx] & STRING_MASK)
 													m2[odx] = 0 ;
 											else
-													m2[odx] = v[idx];
+												m2[odx] = spectralPsiPrime(m[idx],v[idx]);
 											break;
 									} //end mask
 						}}} // end last volume loop
 					}
 				} else {
 					LogMsg(VERB_HIGH,"[nRun] CK loop (Axion)") ;
-					Float calH   = (Float) Rpp/Rscale; // calH = R'/R
 					#pragma omp parallel for schedule(static)
 					for (size_t iz=0; iz < Lz; iz++) {
 						size_t zo = Ly*(Ly+2)*iz ;
@@ -1838,10 +1846,10 @@ void	SpecBin::nRun	(nRunType nrt) {
 
 								switch(mask){
 									case SPMASK_FLAT:
-										m2[odx] = v[idx] - calH*m[idx];
+										m2[odx] = conformal ? v[idx]-calH*m[idx] : static_cast<Float>(Rscale)*v[idx];
 										break;
 									case SPMASK_AXITV:
-										m2[odx] = (v[idx]-calH*m[idx])*0.5*(1-std::tanh(5*(m2h[idx]/ethres-1)));
+										m2[odx] = (conformal ? v[idx]-calH*m[idx] : static_cast<Float>(Rscale)*v[idx])*0.5*(1-std::tanh(5*(m2h[idx]/ethres-1)));
 										break;
 									default:
 									case SPMASK_AXIT:
@@ -1849,7 +1857,7 @@ void	SpecBin::nRun	(nRunType nrt) {
 										if (strdaa[idx] & STRING_MASK)
 											m2[odx] = 0 ;
 										else
-											m2[odx] = v[idx] - calH*m[idx];
+											m2[odx] = conformal ? v[idx]-calH*m[idx] : static_cast<Float>(Rscale)*v[idx];
 										break;
 								} //end mask
 					}}} // end last volume loop
@@ -1896,17 +1904,17 @@ void	SpecBin::nRun	(nRunType nrt) {
 								switch(mask){
 									default:
 									case SPMASK_FLAT:
-												m2[odx] = R2*std::sin(m[idx] * iR2);
+											m2[odx] = R2*std::sin(conformal ? m[idx]*iR2 : (m[idx]+thetaOffset)*Float(.5));
 											break;
 									case SPMASK_AXITV:
-												m2[odx] = R2*std::sin(m[idx] * iR2)*0.5*(1-std::tanh(5*(m2h[idx]/ethres-1)));
+											m2[odx] = R2*std::sin(conformal ? m[idx]*iR2 : (m[idx]+thetaOffset)*Float(.5))*0.5*(1-std::tanh(5*(m2h[idx]/ethres-1)));
 											break;
 									case SPMASK_AXIT:
 									case SPMASK_AXIT2:
 											if (strdaa[idx] & STRING_MASK)
 													m2[odx] = 0 ;
 											else
-													m2[odx] = R2*std::sin(m[idx] * iR2);
+												m2[odx] = R2*std::sin(conformal ? m[idx]*iR2 : (m[idx]+thetaOffset)*Float(.5));
 											break;
 								} //end mask
 						}}} // end last volume loop

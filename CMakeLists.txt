@@ -22,6 +22,7 @@ endif()
 # PROJECT is Axions
 #
 project("AXIONS")
+include(CTest)
 
 #######################################################################
 # Axions OPTIONS
@@ -30,6 +31,7 @@ project("AXIONS")
 
 # build options
 set(USE_GPU OFF CACHE BOOL "builds nVidia gpu support")
+set(USE_GRAV OFF CACHE BOOL "builds dynamical Newtonian-gauge gravity support")
 set(USE_AVX OFF CACHE BOOL "builds Avx support")
 set(USE_AVX2 OFF CACHE BOOL "builds Avx2 support")
 set(USE_AVX512 OFF CACHE BOOL "builds Avx-512 support")
@@ -175,6 +177,9 @@ endif()
 
 if(USE_2DCYL)
   add_compile_definitions(USE_2DCYL)
+endif()
+if(USE_GRAV)
+  add_compile_definitions(USE_GRAV)
 endif()
 if(USE_PAXION_SMALL_X_POT)
   add_compile_definitions(PAXION_POT_SMALL_X)

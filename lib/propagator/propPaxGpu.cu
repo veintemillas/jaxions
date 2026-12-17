@@ -19,6 +19,7 @@ static __device__ __forceinline__ void	propagatePaxCoreGpu_LAP(
                                         const Float * __restrict__ re, 
                                         Float * __restrict__ im, 
                                         const Float * __restrict__ ood2,
+										const Float coefficientScale,
                                         const uint Lx, 
                                         const uint Sf, 
                                         const uint NN)
@@ -60,7 +61,7 @@ static __device__ __forceinline__ void	propagatePaxCoreGpu_LAP(
         // ood2 contains already the necesary constants
         // including deta
         lap += (re[idxPx] + re[idxMx] + re[idxPy] + re[idxMy] + re[idxPz] + re[idxMz] 
-                            - ((Float) 6.)*re0)*ood2[nv-1];
+                            - ((Float) 6.)*re0)*ood2[nv-1]*coefficientScale;
 	}
 
 	im[idx] += lap;
@@ -69,8 +70,9 @@ static __device__ __forceinline__ void	propagatePaxCoreGpu_LAP(
 template<typename Float>
 __global__ void	propagatePAXKernel_LAP(
                         const Float * __restrict__ m, 
-                        Float * __restrict__ v, 
-                        const Float * __restrict__ ood2, 
+	Float * __restrict__ v,
+	const Float * __restrict__ ood2,
+	const Float coefficientScale,
                         const uint Lx, 
                         const uint Sf, 
                         const uint Vo, const uint Vf, 
@@ -88,7 +90,7 @@ __global__ void	propagatePAXKernel_LAP(
 	if	(idx >= Vf)
 		return;
 
-	propagatePaxCoreGpu_LAP<Float>(idx, m, v, ood2, Lx, Sf, NN);
+	propagatePaxCoreGpu_LAP<Float>(idx, m, v, ood2, coefficientScale, Lx, Sf, NN);
 }
 
 /* rotates re,im with position dependent rotation skipping []
@@ -230,6 +232,68 @@ __global__ void propagatePAXKernel_POT(
 	propagatePaxCoreGpu_POT<Float>(idx, m, v, mcdth, isqrtmcR2, iR2, R3);
 }
 
+#ifdef USE_GRAV
+template<typename Float>
+__global__ void rotatePaxionGravityKernel(
+	Float *re, Float *im, const Float *grav, const Float coefficient,
+	const uint Lx, const uint Sf, const size_t Vo, const size_t Vf)
+{
+	const uint x = threadIdx.x+blockDim.x*blockIdx.x;
+	const uint y = threadIdx.y+blockDim.y*blockIdx.y;
+	const uint z = threadIdx.z+blockDim.z*blockIdx.z;
+	if (x >= Lx || y >= Lx) return;
+	const size_t idx = Vo+z*Sf+y*Lx+x;
+	if (idx >= Vf) return;
+	Float sine, cosine;
+	pax_sincos<Float>(coefficient*grav[idx], &sine, &cosine);
+	const Float oldRe = re[idx];
+	re[idx] = cosine*oldRe-sine*im[idx];
+	im[idx] = sine*oldRe+cosine*im[idx];
+}
+
+template<typename Float>
+__global__ void updatePaxionGravityMomentumKernel(
+	const Float *grav, Float *gravP,
+	const Float * __restrict__ coefficients, const Float coefficientScale,
+	const Float hubble, const Float step, const uint Lx, const uint Sf,
+	const size_t Vo, const size_t Vf, const uint NN)
+{
+	const uint x = threadIdx.x+blockDim.x*blockIdx.x;
+	const uint y = threadIdx.y+blockDim.y*blockIdx.y;
+	const uint z = threadIdx.z+blockDim.z*blockIdx.z;
+	if (x >= Lx || y >= Lx) return;
+	const size_t idx = Vo+z*Sf+y*Lx+x;
+	if (idx >= Vf) return;
+	const Float center = grav[idx];
+	Float lap = Float(0);
+	for (uint nv=1; nv<=NN; ++nv)
+	{
+		const size_t px = x+nv >= Lx ? idx+nv-Lx : idx+nv;
+		const size_t mx = x < nv ? idx+Lx-nv : idx-nv;
+		const size_t py = y+nv >= Lx ? idx+nv*Lx-Sf : idx+nv*Lx;
+		const size_t my = y < nv ? idx+Sf-nv*Lx : idx-nv*Lx;
+		const size_t pz = idx+nv*Sf;
+		const size_t mz = idx-nv*Sf;
+		lap += coefficientScale*coefficients[nv-1]*(grav[px]+grav[mx]+grav[py]+grav[my]
+		                                +grav[pz]+grav[mz]-Float(6)*center);
+	}
+	gravP[idx] += (-Float(4)*hubble*gravP[idx]+lap/Float(3))*step;
+}
+
+template<typename Float>
+__global__ void updatePaxionGravityFieldKernel(
+	Float *grav, const Float *gravP, const Float step,
+	const uint Lx, const uint Sf, const size_t Vo, const size_t Vf)
+{
+	const uint x = threadIdx.x+blockDim.x*blockIdx.x;
+	const uint y = threadIdx.y+blockDim.y*blockIdx.y;
+	const uint z = threadIdx.z+blockDim.z*blockIdx.z;
+	if (x >= Lx || y >= Lx) return;
+	const size_t idx = Vo+z*Sf+y*Lx+x;
+	if (idx < Vf) grav[idx] += step*gravP[idx];
+}
+#endif
+
 template<KickDriftType kidi>
 void propagatePaxGPU(
     void *m,
@@ -290,39 +354,26 @@ void propagatePaxGPU(
             {
                 case FIELD_SINGLE:
                 {
-                    float aux[NN];
-                    for (int i =0; i<NN; i++)
-                        aux[i] = (float) ((ppar.PC)[i]*ppar.ood2a*itwomc);
-                    float *ood2 = nullptr;
-                    cudaMalloc(&ood2, NN*sizeof(float));
-                    cudaMemcpy(ood2,aux,NN*sizeof(float),cudaMemcpyHostToDevice);
                     propagatePAXKernel_LAP<float>
                         <<<gridSize, blockSize, 0, stream>>>(
                             static_cast<float *>(m),
                             static_cast<float *>(v),
-                            ood2, Lx, Sf, Vo, Vf, NN
+                            static_cast<const float *>(ppar.PCd),
+							static_cast<float>(ppar.ood2a*itwomc),
+							Lx, Sf, Vo, Vf, NN
                         );
-                    cudaStreamSynchronize(stream);
-                    cudaFree(ood2);
                 }
                 break;
 
                 case FIELD_DOUBLE:
                 {
-                    double aux[NN];
-                    for (int i =0; i<NN; i++)
-                        aux[i] = (double) ((ppar.PC)[i]*ppar.ood2a*itwomc);
-                    double *ood2 = nullptr;
-                    cudaMalloc(&ood2, NN*sizeof(double));
-                    cudaMemcpy(ood2,aux,NN*sizeof(double),cudaMemcpyHostToDevice);
                     propagatePAXKernel_LAP<double>
                         <<<gridSize, blockSize, 0, stream>>>(
                             static_cast<double *>(m),
                             static_cast<double *>(v),
-                            ood2, Lx, Sf, Vo, Vf, NN
+                            static_cast<const double *>(ppar.PCd),
+							ppar.ood2a*itwomc, Lx, Sf, Vo, Vf, NN
                         );
-                    cudaStreamSynchronize(stream);
-                    cudaFree(ood2);
                 } 
                 break;
                 
@@ -378,6 +429,95 @@ void propagatePaxGPU(
 
 CudaCheckError();
 }
+
+#ifdef USE_GRAV
+static inline void paxionGravityLaunchShape(
+	const PropParms &ppar, const size_t Vo, const size_t Vf,
+	const size_t xBlock, const size_t yBlock, const size_t zBlock,
+	dim3 &grid, dim3 &block)
+{
+	const uint Lx = static_cast<uint>(ppar.Lx);
+	const uint Sf = Lx*Lx;
+	const uint bx = static_cast<uint>(xBlock == 0 ? 1 : xBlock);
+	const uint by = static_cast<uint>(yBlock == 0 ? 1 : yBlock);
+	const uint bz = static_cast<uint>(zBlock == 0 ? 1 : zBlock);
+	block = dim3(bx,by,bz);
+	grid = dim3((Lx+bx-1)/bx, (Lx+by-1)/by,
+	            (static_cast<uint>((Vf-Vo)/Sf)+bz-1)/bz);
+}
+
+void rotatePaxionGravityGpu(
+	void *m, void *v, const void *grav, PropParms ppar, const double dt,
+	const size_t Vo, const size_t Vf, const FieldPrecision precision,
+	const size_t xBlock, const size_t yBlock, const size_t zBlock,
+	cudaStream_t stream)
+{
+	if (Vo >= Vf) return;
+	dim3 grid, block;
+	paxionGravityLaunchShape(ppar,Vo,Vf,xBlock,yBlock,zBlock,grid,block);
+	const uint Lx=ppar.Lx, Sf=Lx*Lx;
+	if (precision == FIELD_DOUBLE)
+		rotatePaxionGravityKernel<double><<<grid,block,0,stream>>>(
+			static_cast<double *>(m), static_cast<double *>(v),
+			static_cast<const double *>(grav), -dt*ppar.massA*ppar.R,
+			Lx,Sf,Vo,Vf);
+	else
+		rotatePaxionGravityKernel<float><<<grid,block,0,stream>>>(
+			static_cast<float *>(m), static_cast<float *>(v),
+			static_cast<const float *>(grav),
+			static_cast<float>(-dt*ppar.massA*ppar.R),Lx,Sf,Vo,Vf);
+	CudaCheckError();
+}
+
+void updatePaxionGravityMomentumGpu(
+	const void *grav, void *gravP, PropParms ppar, const double dz,
+	const double c, const size_t Vo, const size_t Vf,
+	const FieldPrecision precision, const size_t xBlock,
+	const size_t yBlock, const size_t zBlock, cudaStream_t stream)
+{
+	if (Vo >= Vf) return;
+	dim3 grid, block;
+	paxionGravityLaunchShape(ppar,Vo,Vf,xBlock,yBlock,zBlock,grid,block);
+	const uint Lx=ppar.Lx, Sf=Lx*Lx;
+	if (precision == FIELD_DOUBLE)
+	{
+		updatePaxionGravityMomentumKernel<double><<<grid,block,0,stream>>>(
+			static_cast<const double *>(grav),static_cast<double *>(gravP),
+			static_cast<const double *>(ppar.PCd),ppar.ood2a,ppar.Rp,dz*c,
+			Lx,Sf,Vo,Vf,ppar.Ng);
+	}
+	else
+	{
+		updatePaxionGravityMomentumKernel<float><<<grid,block,0,stream>>>(
+			static_cast<const float *>(grav),static_cast<float *>(gravP),
+			static_cast<const float *>(ppar.PCd),static_cast<float>(ppar.ood2a),
+			static_cast<float>(ppar.Rp),
+			static_cast<float>(dz*c),Lx,Sf,Vo,Vf,ppar.Ng);
+	}
+	CudaCheckError();
+}
+
+void updatePaxionGravityFieldGpu(
+	void *grav, const void *gravP, PropParms ppar, const double dz, const double d,
+	const size_t Vo, const size_t Vf, const FieldPrecision precision,
+	const size_t xBlock, const size_t yBlock, const size_t zBlock,
+	cudaStream_t stream)
+{
+	if (Vo >= Vf) return;
+	dim3 grid, block;
+	paxionGravityLaunchShape(ppar,Vo,Vf,xBlock,yBlock,zBlock,grid,block);
+	const uint Lx=ppar.Lx, Sf=Lx*Lx;
+	if (precision == FIELD_DOUBLE)
+		updatePaxionGravityFieldKernel<double><<<grid,block,0,stream>>>(
+			static_cast<double *>(grav),static_cast<const double *>(gravP),
+			dz*d,Lx,Sf,Vo,Vf);
+	else
+		updatePaxionGravityFieldKernel<float><<<grid,block,0,stream>>>(
+			static_cast<float *>(grav),static_cast<const float *>(gravP),
+			static_cast<float>(dz*d),Lx,Sf,Vo,Vf);
+	CudaCheckError();
+}
+#endif
 
 template void propagatePaxGPU<AxionEnum::KIDI_LAP>(
     void*, void*, AxionEnum::PropParms_v,

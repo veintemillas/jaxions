@@ -271,8 +271,10 @@ void	writeConf (Scalar *axion, int index, const bool restart)
 	prof.start();
 
 	/*      If needed, transfer data to host        */
-	if (axion->Device() == DEV_GPU)
+	if (axion->Device() == DEV_GPU) {
 		axion->transferCpu(FIELD_MV);
+		axion->transferGravityCpu();
+	}
 
 	/*	Set up parallel access with Hdf5	*/
 	plist_id = H5Pcreate (H5P_FILE_ACCESS);
@@ -457,6 +459,8 @@ void	writeConf (Scalar *axion, int index, const bool restart)
 	double maa = axion->AxionMass(); //axionmass((*axion->zV()), nQcd, zthres, zrestore);
 	double msa = axion->Msa();
 	double few = axion->BckGnd()->Frw();
+	int conformal = axion->Conformal() ? 1 : 0;
+	int thetaShift = axion->ThetaShift();
 
 	writeAttribute(file_id, fStr,   "Field type",    attr_type);
 	writeAttribute(file_id, prec,   "Precision",     attr_type);
@@ -473,6 +477,8 @@ void	writeConf (Scalar *axion, int index, const bool restart)
 	writeAttribute(file_id, axion->zV(),  "z",       H5T_NATIVE_DOUBLE);
 	writeAttribute(file_id, axion->RV(),  "R",       H5T_NATIVE_DOUBLE);
 	writeAttribute(file_id, &few,  "Frw",            H5T_NATIVE_DOUBLE);
+	writeAttribute(file_id, &conformal, "Conformal", H5T_NATIVE_INT);
+	writeAttribute(file_id, &thetaShift, "Theta shift", H5T_NATIVE_INT);
 	if (axion->BckGnd()->UeC()){
 		double Temp = axion->BckGnd()->T(*axion->zV());
 		writeAttribute(file_id, &Temp,  "Temperature", H5T_NATIVE_DOUBLE);
@@ -577,12 +583,19 @@ void	writeConf (Scalar *axion, int index, const bool restart)
 			// writeAttribute(icGrp_id, &kCrit, "Critical kappa",       H5T_NATIVE_DOUBLE);
 			break;
 
-		case	CONF_KM:
+		case	CONF_KM: {
 			sprintf(icStr, "Kinetic Misalignment");
 			writeAttribute(icGrp_id, icStr, "Initial conditions",   attr_type);
-			// save initial theta1,vheta1?
-			// writeAttribute(icGrp_id, &kMax,  "Max k",                H5T_NATIVE_HSIZE);
-			break;
+			writeAttribute(icGrp_id,
+			               &axion->BckGnd()->ICData().kmInitialField,
+			               "KM initial field", H5T_NATIVE_DOUBLE);
+			writeAttribute(icGrp_id,
+			               &axion->BckGnd()->ICData().kmInitialDerivative,
+			               "KM initial derivative", H5T_NATIVE_DOUBLE);
+			hbool_t inputIsTheta = axion->BckGnd()->ICData().kmInitialIsTheta;
+			writeAttribute(icGrp_id, &inputIsTheta,
+			               "KM input is Theta", H5T_NATIVE_HBOOL);
+			} break;
 
 		case	CONF_STRING:
 			sprintf(icStr, "Custom Strings");
@@ -751,6 +764,53 @@ void	writeConf (Scalar *axion, int index, const bool restart)
 
 	H5Sclose (memSpace);
 
+	/* Gravity is stored independently from the scalar representation.  In
+	 * particular, a complex scalar has two values per site while grav and
+	 * grav_p always have exactly one real value per site. */
+	if (axion->GravityEnabled())
+	{
+		const hsize_t gravityTotal = axion->Surf()*axion->TotalDepth();
+		const hsize_t gravitySlab  = axion->Surf();
+		hid_t gravityGroup = H5Gcreate2(file_id, "/gravity", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+
+		hid_t gravityTotalSpace = H5Screate_simple(1, &gravityTotal, maxD);
+		hid_t gravityChunk = H5Pcreate(H5P_DATASET_CREATE);
+		H5Pset_chunk(gravityChunk, 1, &gravitySlab);
+		H5Pset_fill_time(gravityChunk, H5D_FILL_TIME_NEVER);
+		hid_t gravitySet = H5Dcreate(gravityGroup, "grav", dataType, gravityTotalSpace,
+		                               H5P_DEFAULT, gravityChunk, H5P_DEFAULT);
+		hid_t gravityPSet = H5Dcreate(gravityGroup, "grav_p", dataType, gravityTotalSpace,
+		                                H5P_DEFAULT, gravityChunk, H5P_DEFAULT);
+		hid_t gravitySpace = H5Dget_space(gravitySet);
+		hid_t gravityPSpace = H5Dget_space(gravityPSet);
+		hid_t gravityMemSpace = H5Screate_simple(1, &gravitySlab, NULL);
+
+		for (hsize_t zDim = 0; zDim < static_cast<hsize_t>(axion->Depth()); zDim++)
+		{
+			hsize_t gravityOffset = (static_cast<hsize_t>(myRank*axion->Depth()) + zDim)*gravitySlab;
+			H5Sselect_hyperslab(gravitySpace, H5S_SELECT_SET, &gravityOffset, NULL, &gravitySlab, NULL);
+			H5Sselect_hyperslab(gravityPSpace, H5S_SELECT_SET, &gravityOffset, NULL, &gravitySlab, NULL);
+			auto gravityError = H5Dwrite(gravitySet, dataType, gravityMemSpace, gravitySpace, plist_id,
+			                                  static_cast<char *>(axion->gravStart()) + gravitySlab*zDim*dataSize);
+			auto gravityPError = H5Dwrite(gravityPSet, dataType, gravityMemSpace, gravityPSpace, plist_id,
+			                                   static_cast<char *>(axion->gravPStart()) + gravitySlab*zDim*dataSize);
+			if (gravityError < 0 || gravityPError < 0)
+			{
+				LogError("Error writing gravity datasets");
+				exit(1);
+			}
+		}
+
+		H5Sclose(gravityMemSpace);
+		H5Sclose(gravitySpace);
+		H5Sclose(gravityPSpace);
+		H5Dclose(gravitySet);
+		H5Dclose(gravityPSet);
+		H5Pclose(gravityChunk);
+		H5Sclose(gravityTotalSpace);
+		H5Gclose(gravityGroup);
+	}
+
 	/*	Close the file		*/
 	H5Pclose (chunk_id);
 	H5Sclose (totalSpace);
@@ -838,6 +898,21 @@ void	writeConf (Scalar *axion, int index, const bool restart)
 			return;
 		}
 		H5Pclose(plist_id);
+
+		const bool fileHasGravity =
+			H5Lexists(file_id, "/gravity/grav", H5P_DEFAULT) > 0 &&
+			H5Lexists(file_id, "/gravity/grav_p", H5P_DEFAULT) > 0;
+		/* Files written before angular storage existed are conformal. */
+		int conformalRead = 1;
+		int thetaShiftRead = 0;
+		if (H5Aexists(file_id, "Conformal") > 0)
+			readAttribute(file_id, &conformalRead, "Conformal", H5T_NATIVE_INT);
+		if (H5Aexists(file_id, "Theta shift") > 0)
+			readAttribute(file_id, &thetaShiftRead, "Theta shift", H5T_NATIVE_INT);
+		if (fileHasGravity)
+		{
+			LogMsg(VERB_NORMAL, "Dynamical gravity fields found in configuration");
+		}
 
 		/*	                    Attributes	                         */
 
@@ -1411,6 +1486,14 @@ void	writeConf (Scalar *axion, int index, const bool restart)
 				}
 			}
 
+		if (fileHasGravity &&
+		    (ictemp.Nx != Nx_read || ictemp.Ny != Ny_read || ictemp.Nz != Nz_read))
+		{
+			LogError("Gravity restart requires the saved grid (%zux%zux%zu); requested grid is %zux%zux%zu",
+			         Nx_read, Ny_read, Nz_read, ictemp.Nx, ictemp.Ny, ictemp.Nz);
+			exit(1);
+		}
+
 		if ( (ictemp.Nx == Nx_read) && (ictemp.Ny == Ny_read) && (ictemp.Nz == Nz_read)){
 			LogMsg(VERB_NORMAL,"[rc] Reading exact size %dx%dx%d(x%d), size requested %dx%dx%d(x%d)",Nx_read,Ny_read,Nz_read,zGrid, ictemp.Nx,ictemp.Ny,ictemp.Nz,zGrid);
 		}
@@ -1479,6 +1562,8 @@ void	writeConf (Scalar *axion, int index, const bool restart)
 		}
 		size_t Nxdummy=0,Nzdummy=0;
 		(*axion) = new Scalar(myCosmos, Nxdummy, Nzdummy, precision, wasGPU? DEV_GPU : cDev, zTmp, lowmem, zGrid, fTypeCreate,    lType, myCosmos->ICData().Nghost);
+		(*axion)->setConformal(conformalRead != 0);
+		(*axion)->setThetaShift(thetaShiftRead);
 		if (wasGPU)
 			(*axion)->setDev(DEV_CPU);
 
@@ -1549,6 +1634,44 @@ void	writeConf (Scalar *axion, int index, const bool restart)
 		H5Dclose (mset_id);
 		H5Dclose (vset_id);
 		H5Sclose (memSpace);
+
+		if (fileHasGravity)
+		{
+			if (!(*axion)->GravityEnabled())
+			{
+				LogError("Gravity datasets are present but gravity storage was not enabled");
+				exit(1);
+			}
+
+			const hsize_t gravitySlab = Nx_read*Ny_read;
+			hid_t gravitySet = H5Dopen(file_id, "/gravity/grav", H5P_DEFAULT);
+			hid_t gravityPSet = H5Dopen(file_id, "/gravity/grav_p", H5P_DEFAULT);
+			hid_t gravitySpace = H5Dget_space(gravitySet);
+			hid_t gravityPSpace = H5Dget_space(gravityPSet);
+			hid_t gravityMemSpace = H5Screate_simple(1, &gravitySlab, NULL);
+
+			for (hsize_t zDim = 0; zDim < Nz_read; zDim++)
+			{
+				hsize_t gravityOffset = (static_cast<hsize_t>(myRank*Nz_read) + zDim)*gravitySlab;
+				H5Sselect_hyperslab(gravitySpace, H5S_SELECT_SET, &gravityOffset, NULL, &gravitySlab, NULL);
+				H5Sselect_hyperslab(gravityPSpace, H5S_SELECT_SET, &gravityOffset, NULL, &gravitySlab, NULL);
+				auto gravityError = H5Dread(gravitySet, dataType, gravityMemSpace, gravitySpace, plist_id,
+				                                 static_cast<char *>((*axion)->gravStart()) + gravitySlab*zDim*dataSize);
+				auto gravityPError = H5Dread(gravityPSet, dataType, gravityMemSpace, gravityPSpace, plist_id,
+				                                  static_cast<char *>((*axion)->gravPStart()) + gravitySlab*zDim*dataSize);
+				if (gravityError < 0 || gravityPError < 0)
+				{
+					LogError("Error reading gravity datasets");
+					exit(1);
+				}
+			}
+
+			H5Sclose(gravityMemSpace);
+			H5Sclose(gravitySpace);
+			H5Sclose(gravityPSpace);
+			H5Dclose(gravitySet);
+			H5Dclose(gravityPSet);
+		}
 
 		/*	Close the file		*/
 
@@ -1665,8 +1788,10 @@ void	writeConf (Scalar *axion, int index, const bool restart)
 			(*axion)->setDev(DEV_GPU);
 		}
 
-		if (cDev == DEV_GPU)
+		if (cDev == DEV_GPU) {
 			(*axion)->transferDev(FIELD_MV);
+			(*axion)->transferGravityDev();
+		}
 
 		LogMsg (VERB_NORMAL, "[rC] Read %lu bytes", ((size_t) Nz_read)*slab*2 + 77);
 		/* If transformed add information */
@@ -1860,6 +1985,8 @@ void	createMeas (Scalar *axion, int index)
 	double maa = axion->AxionMass();
 	double ms  = sqrt(axion->SaxionMassSq());
 	double msa = axion->Msa();
+	int conformal = axion->Conformal() ? 1 : 0;
+	int thetaShift = axion->ThetaShift();
 
 	writeAttribute(meas_id, fStr,   "Field type",    attr_type);
 	writeAttribute(meas_id, prec,   "Precision",     attr_type);
@@ -1876,6 +2003,8 @@ void	createMeas (Scalar *axion, int index)
 	writeAttribute(meas_id, &lSize, "Physical size", H5T_NATIVE_DOUBLE);
 	writeAttribute(meas_id, axion->zV(),  "z",       H5T_NATIVE_DOUBLE);
 	writeAttribute(meas_id, axion->RV(),  "R",       H5T_NATIVE_DOUBLE);
+	writeAttribute(meas_id, &conformal, "Conformal", H5T_NATIVE_INT);
+	writeAttribute(meas_id, &thetaShift, "Theta shift", H5T_NATIVE_INT);
 	if (axion->BckGnd()->UeC()){
 		double Temp = axion->BckGnd()->T(*axion->zV());
 		writeAttribute(meas_id, &Temp,  "Temperature", H5T_NATIVE_DOUBLE);
@@ -1973,12 +2102,19 @@ void	createMeas (Scalar *axion, int index)
 			// writeAttribute(icGrp_id, &kCrit, "Critical kappa",       H5T_NATIVE_DOUBLE);
 			break;
 
-		case	CONF_KM:
+		case	CONF_KM: {
 			sprintf(icStr, "Kinetic Misalignment");
 			writeAttribute(icGrp_id, icStr, "Initial conditions",   attr_type);
-			// save initial theta1,vheta1?
-			// writeAttribute(icGrp_id, &kMax,  "Max k",                H5T_NATIVE_HSIZE);
-			break;
+			writeAttribute(icGrp_id,
+			               &axion->BckGnd()->ICData().kmInitialField,
+			               "KM initial field", H5T_NATIVE_DOUBLE);
+			writeAttribute(icGrp_id,
+			               &axion->BckGnd()->ICData().kmInitialDerivative,
+			               "KM initial derivative", H5T_NATIVE_DOUBLE);
+			hbool_t inputIsTheta = axion->BckGnd()->ICData().kmInitialIsTheta;
+			writeAttribute(icGrp_id, &inputIsTheta,
+			               "KM input is Theta", H5T_NATIVE_HBOOL);
+			} break;
 
 		case	CONF_STRING:
 			sprintf(icStr, "Custom Strings");
@@ -2919,12 +3055,38 @@ void	writeArray (const double *aData, size_t aSize, const char *group, const cha
 		group_id = H5Gcreate2(base_id, dataName, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
 	else {
 		if (status > 0) {
-			group_id = H5Gopen2(base_id, dataName, H5P_DEFAULT);		// Group exists, but it shouldn't
-			LogMsg(VERB_NORMAL, "Warning: group %s exists!", dataName);	// Since this is weird, log it
+			group_id = H5Gopen2(base_id, dataName, H5P_DEFAULT);
 		} else {
 			LogError ("Error: can't check whether group %s exists", dataName);
+			H5Gclose(base_id);
+			prof.stop();
 			return;
 		}
+	}
+
+	/* A repeated measurement flag can request the same array twice.  Keep the
+	 * first dataset rather than calling H5Dcreate on an existing `data` link,
+	 * which would produce an invalid dataset handle and a misleading write
+	 * error. */
+	status = H5Lexists(group_id, "data", H5P_DEFAULT);
+	if (status > 0)
+	{
+		LogMsg(VERB_NORMAL,
+		       "Warning: dataset %s/%s/data already exists; skipping duplicate write",
+		       group, dataName);
+		H5Gclose(group_id);
+		H5Gclose(base_id);
+		prof.stop();
+		return;
+	}
+	if (status < 0)
+	{
+		LogError("Error: can't check whether dataset %s/%s/data exists",
+		         group, dataName);
+		H5Gclose(group_id);
+		H5Gclose(base_id);
+		prof.stop();
+		return;
 	}
 /*
 	disableErrorStack();

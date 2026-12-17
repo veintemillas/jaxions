@@ -1106,18 +1106,22 @@ inline void propLinearModeKernelXeon(
 // 		opCode(store_pd, &m2[i], mnew);
 // 	}
 
-	/* overwrite zero mode with correct scalar equation */
+	/* The legacy path evolves homogeneous Psi directly.  In the hilltop-safe
+	 * path epsilon is authoritative and the caller reconstructs Psi and Psi'
+	 * after advancing R, so do not overwrite slot zero here. */
+	if (!useEpsilonZeroMode)
+	{
+		const double acc0  = Rpp*ctheta0 - mR2s;
+		const double v0new = ctheta0p + dzc*acc0;
+		const double m0new = ctheta0  + dzd*v0new;
 
-	const double acc0  = Rpp*ctheta0 - mR2s;
-	const double v0new = ctheta0p + dzc*acc0;
-	const double m0new = ctheta0  + dzd*v0new;
+		v[0]  = v0new;
+		m2[0] = m0new;
 
-	v[0]  = v0new;
-	m2[0] = m0new;
-
-	LogMsg(VERB_PARANOID,
-		"[LNK] zero mode th %.3e cthp %.3e acc %.3e -> cth %.3e cthp %.3e",
-		theta0, ctheta0p, acc0, m0new, v0new);
+		LogMsg(VERB_PARANOID,
+			"[LNK] zero mode th %.3e cthp %.3e acc %.3e -> cth %.3e cthp %.3e",
+			theta0, ctheta0p, acc0, m0new, v0new);
+	}
 
 #undef _MData_
 #undef step
